@@ -6,6 +6,11 @@ priv struct SlideEntry {
     index: u64
 }
 
+/// Last column Excel allows (`XFD`).
+const XLSX_MAX_COLS: u64 = 16_384
+/// Bytes a worker expands before it reports to the shared budget.
+const XLSX_CHARGE_BYTES: u64 = 65_536
+
 priv struct FlatStrings {
     data: std.bytes.Bytes
     ends: Vec<u64>
@@ -181,7 +186,7 @@ pub fn extract_xlsx(data: [u8], opts: Options) -> Document needs { std.tasks.Tas
         _ => fail Error.Invalid("Excel worksheet could not be read or exceeds size limit")
     }
 
-    let table = parse_xlsx_sheet_parallel(sheet_bytes, shared)
+    let table = parse_xlsx_sheet_parallel(sheet_bytes, shared, opts.max_bytes)?
     Document {
         format: .Xlsx
         segments: []
@@ -337,11 +342,12 @@ priv fn parse_shared_strings_flat(src: [u8]) -> FlatStrings {
 }
 
 /// Split large XLSX worksheets at `</row>` boundaries and parse across all CPU cores.
-priv fn parse_xlsx_sheet_parallel(src: [u8], shared: FlatStrings) -> Table needs { std.tasks.Tasks } {
+priv fn parse_xlsx_sheet_parallel(src: [u8], shared: FlatStrings, max_bytes: u64) -> Table needs { std.tasks.Tasks } fails { Error } {
+    let used: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let len = src.len()
     let workers = std.tasks.Tasks.width()
     if len < 262_144 || workers <= 1 {
-        return parse_xlsx_sheet_fast(src, shared)
+        return parse_xlsx_sheet_fast(src, shared, used, max_bytes)?
     }
     let nchunks = workers * 2
     let step = len / nchunks
@@ -357,20 +363,25 @@ priv fn parse_xlsx_sheet_parallel(src: [u8], shared: FlatStrings) -> Table needs
     }
     cuts.push(len)
     if cuts.len() <= 2 {
-        return parse_xlsx_sheet_fast(src, shared)
+        return parse_xlsx_sheet_fast(src, shared, used, max_bytes)?
     }
 
     let count = cuts.len() - 1
     let ids = [idx for idx in 0u64..count]
     let parts = std.tasks.par_map_dynamic(ids, 1) { idx =>
-        parse_xlsx_sheet_fast(src[cuts[idx]..cuts[idx + 1]], shared)
+        try {
+            Option.Some(parse_xlsx_sheet_fast(src[cuts[idx]..cuts[idx + 1]], shared, used, max_bytes)?)
+        } catch {
+            _ => Option.None
+        }
     }
 
     let total_bytes = 0u64
     let total_cells = 0u64
     let total_rows = 0u64
     let max_cols = 0u64
-    for p in parts {
+    for part_opt in parts {
+        let .Some(p) = part_opt else { fail xlsx_too_large() }
         total_bytes = total_bytes + p.data.len()
         total_cells = total_cells + p.cell_ends.len()
         total_rows = total_rows + p.row_ends.len()
@@ -381,7 +392,8 @@ priv fn parse_xlsx_sheet_parallel(src: [u8], shared: FlatStrings) -> Table needs
     let merged_rows: Vec<u64> = Vec.with_capacity(total_rows)
     let byte_base = 0u64
     let cell_base = 0u64
-    for p in parts {
+    for part_opt in parts {
+        let .Some(p) = part_opt else { continue }
         merged_data.push_bytes(p.data.view_of())
         let ci = 0u64
         while ci < p.cell_ends.len() {
@@ -416,8 +428,18 @@ priv fn find_row_end_after(src: [u8], from: u64) -> u64 {
     len
 }
 
+priv fn xlsx_too_large() -> Error {
+    Error.TooLarge("Excel worksheet expands past the size limit")
+}
+
+/// Add `n` expanded bytes to the budget every worker shares.
+priv fn charge_xlsx(used: std.sync.Atomic<u64>, n: u64, max_bytes: u64) fails { Error } {
+    if used.fetch_add(n, .Relaxed) + n > max_bytes { fail xlsx_too_large() }
+}
+
 /// High-speed single-pass byte scanner for `xl/worksheets/sheet*.xml` directly into a flat Table.
-priv fn parse_xlsx_sheet_fast(src: [u8], shared: FlatStrings) -> Table {
+/// Cell text and the blanks implied by skipped columns are charged to `used` before they are stored.
+priv fn parse_xlsx_sheet_fast(src: [u8], shared: FlatStrings, used: std.sync.Atomic<u64>, max_bytes: u64) -> Table fails { Error } {
     let len = src.len()
     let out_data = std.bytes.Bytes.with_capacity(len / 3 + 64)
     let cell_ends: Vec<u64> = Vec.with_capacity(len / 28 + 32)
@@ -431,6 +453,8 @@ priv fn parse_xlsx_sheet_fast(src: [u8], shared: FlatStrings) -> Table {
     let row_cells = 0u64
     let cell_is_shared = false
     let cell_wrote = false
+    let in_phonetic = false
+    let pending = 0u64
 
     while i < len {
         while i < len && src[i] != '<' { i = i + 1 }
@@ -460,6 +484,8 @@ priv fn parse_xlsx_sheet_fast(src: [u8], shared: FlatStrings) -> Table {
                 }
                 in_row = false
                 row_cells = 0
+            } else if in_phonetic && is_phonetic_tag(src, nstart, tag_end) {
+                in_phonetic = false
             }
         } else {
             let self_close = src[tag_end - 1] == '/'
@@ -467,6 +493,20 @@ priv fn parse_xlsx_sheet_fast(src: [u8], shared: FlatStrings) -> Table {
                 in_row = true
                 row_cells = 0
             } else if in_row && is_single_char_tag(src, tag_start, tag_end, 'c') {
+                // Blank cells may be omitted, so fill the gap up to the column in `r="C2"`.
+                if cell_column(src, tag_start, tag_end) is .Some(col) {
+                    if col > row_cells {
+                        pending = pending + (col - row_cells) * 8
+                        if pending >= XLSX_CHARGE_BYTES {
+                            charge_xlsx(used, pending, max_bytes)?
+                            pending = 0
+                        }
+                        while row_cells < col {
+                            cell_ends.push(out_data.len())
+                            row_cells = row_cells + 1
+                        }
+                    }
+                }
                 if self_close {
                     cell_ends.push(out_data.len())
                     row_cells = row_cells + 1
@@ -474,7 +514,7 @@ priv fn parse_xlsx_sheet_fast(src: [u8], shared: FlatStrings) -> Table {
                     cell_is_shared = has_shared_string_attr(src, tag_start, tag_end)
                     cell_wrote = false
                 }
-            } else if in_row && !self_close && (is_single_char_tag(src, tag_start, tag_end, 'v') || is_single_char_tag(src, tag_start, tag_end, 't')) {
+            } else if in_row && !self_close && !in_phonetic && (is_single_char_tag(src, tag_start, tag_end, 'v') || is_single_char_tag(src, tag_start, tag_end, 't')) {
                 let text_start = i
                 while i < len && src[i] != '<' { i = i + 1 }
                 let val_slice = src[text_start..i]
@@ -483,21 +523,35 @@ priv fn parse_xlsx_sheet_fast(src: [u8], shared: FlatStrings) -> Table {
                         if idx < ss_count {
                             let s_start = if idx == 0 { 0u64 } else { shared.ends[idx - 1] }
                             let s_end = shared.ends[idx]
+                            pending = pending + (s_end - s_start)
+                            if pending >= XLSX_CHARGE_BYTES {
+                                charge_xlsx(used, pending, max_bytes)?
+                                pending = 0
+                            }
                             out_data.push_bytes(ss_raw[s_start..s_end])
                         }
                     }
                 } else if !val_slice.is_empty() {
+                    let before = out_data.len()
                     push_xml_decoded_fast(mut out_data, val_slice)
+                    pending = pending + (out_data.len() - before)
                 }
                 if !cell_wrote {
                     cell_ends.push(out_data.len())
                     row_cells = row_cells + 1
                     cell_wrote = true
+                } else {
+                    // Rich inline strings hold several `<t>` runs in one cell.
+                    let last = cell_ends.len() - 1
+                    cell_ends[last] = out_data.len()
                 }
+            } else if in_row && !self_close && is_phonetic_tag(src, tag_start, tag_end) {
+                in_phonetic = true
             }
         }
     }
 
+    charge_xlsx(used, pending, max_bytes)?
     Table {
         data: move out_data
         cell_ends: move cell_ends
@@ -546,6 +600,14 @@ priv fn is_row_tag(src: [u8], start: u64, end: u64) -> bool {
     ls + 3 == end || is_tag_delim(src[ls + 3])
 }
 
+/// `<rPh>` holds a pronunciation guide, not displayed text.
+priv fn is_phonetic_tag(src: [u8], start: u64, end: u64) -> bool {
+    let ls = local_name_start(src, start, end)
+    if ls + 3 > end { return false }
+    if src[ls] != 'r' || src[ls + 1] != 'P' || src[ls + 2] != 'h' { return false }
+    ls + 3 == end || is_tag_delim(src[ls + 3])
+}
+
 priv fn has_shared_string_attr(src: [u8], start: u64, end: u64) -> bool {
     let i = start
     while i + 5 <= end {
@@ -558,6 +620,25 @@ priv fn has_shared_string_attr(src: [u8], start: u64, end: u64) -> bool {
         i = i + 1
     }
     false
+}
+
+/// Zero-based column from a cell tag's `r="C2"` attribute; `.None` when absent or not a valid column.
+priv fn cell_column(src: [u8], start: u64, end: u64) -> Option<u64> {
+    let i = start
+    while i + 4 < end {
+        if is_tag_delim(src[i]) && src[i + 1] == 'r' && src[i + 2] == '=' && (src[i + 3] == '"' || src[i + 3] == '\'') {
+            let col = 0u64
+            let j = i + 4
+            while j < end && src[j] >= 'A' && src[j] <= 'Z' {
+                col = col * 26 + (src[j] - 'A').to_u64() + 1
+                if col > XLSX_MAX_COLS { return .None }
+                j = j + 1
+            }
+            return if col == 0 { .None } else { .Some(col - 1) }
+        }
+        i = i + 1
+    }
+    .None
 }
 
 priv fn parse_u64_slice(b: [u8]) -> Option<u64> {
