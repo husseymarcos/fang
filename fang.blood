@@ -265,14 +265,20 @@ priv fn format_markdown_table_parallel(t: Table) -> str needs { std.tasks.Tasks 
     let chunks = std.tasks.par_map_dynamic(ids, 1) { k =>
         let r_start = k * chunk_rows
         let r_end = if r_start + chunk_rows < nrows { r_start + chunk_rows } else { nrows }
-        let out = std.bytes.Bytes.with_capacity((r_end - r_start) * (cols * 14 + 4))
+        let c0 = if r_start == 0 { 0u64 } else { t.row_ends[r_start - 1] }
+        let c1 = t.row_ends[r_end - 1]
+        let b0 = if c0 == 0 { 0u64 } else { t.cell_ends[c0 - 1] }
+        let b1 = if c1 == 0 { 0u64 } else { t.cell_ends[c1 - 1] }
+        let out = std.bytes.Bytes.with_capacity(b1 - b0 + (c1 - c0) * 3 + (r_end - r_start) * 2 + 64)
         let r = r_start
         while r < r_end {
             let cell_idx = if r == 0 { 0u64 } else { t.row_ends[r - 1] }
             let row_end = t.row_ends[r]
             out.push_byte('|')
+            // Only the header is padded: GFM fills in short rows, and padding them costs rows * cols.
+            let width = if r == 0 { cols } else { row_end - cell_idx }
             let c = 0u64
-            while c < cols {
+            while c < width {
                 out.push_byte(' ')
                 if cell_idx < row_end {
                     let b_start = if cell_idx == 0 { 0u64 } else { t.cell_ends[cell_idx - 1] }
@@ -357,7 +363,7 @@ priv fn format_markdown_table(t: Table) -> str {
     let nrows = t.row_ends.len()
     let cols = t.max_cols
     if nrows == 0 || cols == 0 { return "" }
-    let est = t.data.len() + nrows * (cols * 3 + 2) + cols * 6 + 64
+    let est = t.data.len() + t.cell_ends.len() * 3 + nrows * 2 + cols * 9 + 64
     let out = std.bytes.Bytes.with_capacity(est)
     let raw = t.data.view_of()
     let r = 0u64
@@ -365,8 +371,10 @@ priv fn format_markdown_table(t: Table) -> str {
     while r < nrows {
         let row_end = t.row_ends[r]
         out.push_byte('|')
+        // Only the header is padded: GFM fills in short rows, and padding them costs rows * cols.
+        let width = if r == 0 { cols } else { row_end - cell_idx }
         let c = 0u64
-        while c < cols {
+        while c < width {
             out.push_byte(' ')
             if cell_idx < row_end {
                 let b_start = if cell_idx == 0 { 0u64 } else { t.cell_ends[cell_idx - 1] }
@@ -556,11 +564,18 @@ pub fn normalize_utf8_into(mut out: std.bytes.Bytes, b: [u8]) {
         if i >= len { break }
         if need_space { out.push_byte(' ') }
         let run_start = i
+        // A lone space before a visible byte is already normalized, so it stays in the run.
         while i < len {
             let ch = b[i]
-            if ch <= ' ' && (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == 0x0cu8 || ch == 0x0bu8 || ch == 0u8) {
-                break
+            if ch > ' ' {
+                i = i + 1
+                continue
             }
+            if ch == ' ' && i + 1 < len && b[i + 1] > ' ' {
+                i = i + 2
+                continue
+            }
+            if ch == ' ' || (ch >= 0x09u8 && ch <= 0x0du8) || ch == 0u8 { break }
             i = i + 1
         }
         out.push_bytes(b[run_start..i])

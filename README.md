@@ -38,7 +38,7 @@ blood build --release --lto thin --opt 3 -o ~/.local/bin/fang
 | `--json` | Emit `[{"page": 1, "text": "..."}]` JSON segments |
 | `--csv` | Emit normalized CSV (best for XLSX and CSV) |
 | `--format FMT` | Override auto-detection: `pdf`, `docx`, `pptx`, `xlsx`, `csv`, `txt` |
-| `--max-bytes N` | Decompressed byte budget (default: `52428800`, 50 MiB) |
+| `--max-bytes N` | Byte budget for decompressed input and expanded XLSX cells (default: `52428800`, 50 MiB) |
 | `--max-slides N` | Maximum PPTX slides allowed (default: `250`) |
 | `--max-pages N` | Maximum PDF pages allowed (default: `1000`) |
 | `--raw` | Keep original whitespace instead of collapsing runs |
