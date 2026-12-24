@@ -1,0 +1,64 @@
+namespace fang
+
+pub fn extract_csv_doc(data: [u8], opts: Options) -> Document fails { Error } {
+    let text = decode_text(data)
+    let bytes = std.bytes.of_str(text)
+    let delim = detect_delimiter(bytes)
+    let copts = csv.Options { delimiter: delim }
+
+    let cursor = csv.Cursor.new(0, 1)
+    let rec = csv.OwnedRecord.new()
+    let rows: Vec<Vec<str>> = []
+
+    loop {
+        let next = try {
+            cursor.next_record(bytes, copts, mut rec)?
+        } catch {
+            _ => fail Error.Invalid("CSV could not be parsed")
+        }
+        match next {
+            .None => break
+            .Some(_) => {
+                if rec.is_empty() { continue }
+                let row: Vec<str> = []
+                let i = 0u64
+                while i < rec.len() {
+                    row.push(bytes_to_str_lossy(rec.field(i)))
+                    i = i + 1
+                }
+                rows.push(move row)
+            }
+        }
+    }
+
+    let plain = rows_to_plain_text(rows, opts.normalize)
+    Document {
+        format: .Csv
+        segments: [Segment { page: .None, text: move plain }]
+        rows: move rows
+    }
+}
+
+priv fn detect_delimiter(bytes: [u8]) -> u8 {
+    let commas = 0u64
+    let semis = 0u64
+    let tabs = 0u64
+    let in_quote = false
+    let limit = if bytes.len() > 4096 { 4096u64 } else { bytes.len() }
+    let i = 0u64
+    while i < limit {
+        let ch = bytes[i]
+        if ch == '"' {
+            in_quote = !in_quote
+        } else if !in_quote {
+            if ch == '\n' { break }
+            if ch == ',' { commas = commas + 1 }
+            else if ch == ';' { semis = semis + 1 }
+            else if ch == '\t' { tabs = tabs + 1 }
+        }
+        i = i + 1
+    }
+    if tabs > commas && tabs >= semis { return '\t' }
+    if semis > commas { return ';' }
+    ','
+}

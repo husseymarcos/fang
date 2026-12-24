@@ -1,0 +1,139 @@
+namespace fang
+
+const USAGE: str = "usage: fang FILE [options]     (FILE may be - to read standard input)
+
+  -o OUT            write output to file instead of stdout
+  --json            emit [{\"page\": 1, \"text\": \"...\"}] JSON segments
+  --csv             emit normalized CSV (best for XLSX and CSV)
+  --format FMT      override detection: pdf, docx, pptx, xlsx, csv, txt
+  --max-bytes N     decompressed byte budget (default: 52428800)
+  --max-slides N    maximum slides for PPTX (default: 250)
+  --max-pages N     maximum pages for PDF (default: 1000)
+  --raw             keep original whitespace instead of normalizing"
+
+@derive(Copy, Eq)
+priv enum OutMode {
+    Markdown
+    Json
+    Csv
+}
+
+fn save(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+}
+
+fn parse_u64_flag(val: str) -> Option<u64> {
+    if val.is_empty() { return .None }
+    let out = 0u64
+    let i = 0u64
+    while i < val.len() {
+        let ch = val.byte(i)
+        if ch < '0' || ch > '9' { return .None }
+        out = out * 10 + (ch - '0').to_u64()
+        i = i + 1
+    }
+    .Some(out)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let input = ""
+        let output = ""
+        let mode = OutMode.Markdown
+        let opts = Options {}
+        let i = 0u64
+
+        while i < args.len() {
+            let a = args[i].clone()
+            if a == "-h" || a == "--help" {
+                std.sys.Stdio.eprintln(USAGE)
+                return 0u8
+            } else if a == "--json" {
+                mode = .Json
+            } else if a == "--csv" {
+                mode = .Csv
+            } else if a == "--raw" {
+                opts.normalize = false
+            } else if (a == "-o" || a == "--format" || a == "--max-bytes" || a == "--max-slides" || a == "--max-pages") && i + 1 < args.len() {
+                i = i + 1
+                let v = args[i].clone()
+                if a == "-o" {
+                    output = move v
+                } else if a == "--format" {
+                    let .Some(fmt) = Format.parse(v) else {
+                        std.sys.Stdio.eprintln("fang: unknown format '$v'; try pdf, docx, pptx, xlsx, csv, or txt")
+                        return 2u8
+                    }
+                    opts.format = fmt
+                } else if a == "--max-bytes" {
+                    let .Some(n) = parse_u64_flag(v) else {
+                        std.sys.Stdio.eprintln("fang: invalid --max-bytes '$v'")
+                        return 2u8
+                    }
+                    opts.max_bytes = n
+                } else if a == "--max-slides" {
+                    let .Some(n) = parse_u64_flag(v) else {
+                        std.sys.Stdio.eprintln("fang: invalid --max-slides '$v'")
+                        return 2u8
+                    }
+                    opts.max_slides = n
+                } else {
+                    let .Some(n) = parse_u64_flag(v) else {
+                        std.sys.Stdio.eprintln("fang: invalid --max-pages '$v'")
+                        return 2u8
+                    }
+                    opts.max_pages = n
+                }
+            } else if input.is_empty() && (a == "-" || !a.starts_with("-")) {
+                input = move a
+            } else {
+                std.sys.Stdio.eprintln(USAGE)
+                return 2u8
+            }
+            i = i + 1
+        }
+
+        if input.is_empty() {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2u8
+        }
+
+        if input != "-" {
+            opts.filename = input.clone()
+        }
+
+        try {
+            let doc = if input == "-" {
+                let b = std.bytes.Bytes.new()
+                while std.sys.Stdio.read_in(mut b)? > 0 {}
+                extract(b.view_of(), opts)?
+            } else {
+                let data = std.sys.Fs.read(input)?
+                extract(data, opts)?
+            }
+            let rendered = match mode {
+                .Markdown => render_markdown(doc)
+                .Json => render_json(doc)
+                .Csv => render_csv(doc)
+            }
+            if output.is_empty() {
+                std.sys.Stdio.write_out(rendered)?
+            } else {
+                save(output, rendered)?
+            }
+            0u8
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("fang: could not read $input")
+                1u8
+            }
+            e => {
+                std.sys.Stdio.eprintln("fang: ${format_error(e)}")
+                1u8
+            }
+        }
+    }
+}

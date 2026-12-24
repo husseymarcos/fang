@@ -1,0 +1,6 @@
+Package {
+    name: "fang"
+    version: "0.1.0"
+    entry: "fang.main"
+    deps: [Dep { name: "pdf", source: .Blood }, Dep { name: "zip", source: .Blood }, Dep { name: "xml", source: .Blood }, Dep { name: "csv", source: .Blood }]
+}

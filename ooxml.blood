@@ -1,0 +1,409 @@
+namespace fang
+
+priv struct SlideEntry {
+    num: u64
+    index: u64
+}
+
+pub fn detect_ooxml(data: [u8]) -> Format {
+    let zopts = zip.Options.default()
+    let arch = try {
+        zip.Archive.from_bytes_with(data, zopts)?
+    } catch {
+        _ => return .Text
+    }
+    if arch.find("word/document.xml") is .Some(_) { return .Docx }
+    if arch.find("xl/workbook.xml") is .Some(_) { return .Xlsx }
+    if arch.find("ppt/presentation.xml") is .Some(_) { return .Pptx }
+    for entry in arch.entries() {
+        if entry.path.starts_with("ppt/slides/slide") { return .Pptx }
+        if entry.path.starts_with("xl/worksheets/sheet") { return .Xlsx }
+        if entry.path.starts_with("word/") { return .Docx }
+    }
+    .Text
+}
+
+pub fn extract_docx(data: [u8], opts: Options) -> Document fails { Error } {
+    let zopts = zip_options(opts.max_bytes)
+    let arch = try {
+        zip.Archive.from_bytes_with(data, zopts)?
+    } catch {
+        _ => fail Error.Invalid("Word document is not a valid ZIP archive")
+    }
+    let xml_bytes = try {
+        arch.bytes("word/document.xml", zopts)?
+    } catch {
+        _ => fail Error.Invalid("Word document is missing word/document.xml or exceeds size limit")
+    }
+    let text = extract_xml_text_runs(xml_bytes, "t", opts.normalize)?
+    Document {
+        format: .Docx
+        segments: [Segment { page: .None, text: move text }]
+        rows: []
+    }
+}
+
+pub fn extract_pptx(data: [u8], opts: Options) -> Document fails { Error } {
+    let zopts = zip_options(opts.max_bytes)
+    let arch = try {
+        zip.Archive.from_bytes_with(data, zopts)?
+    } catch {
+        _ => fail Error.Invalid("PowerPoint file is not a valid ZIP archive")
+    }
+
+    let slides: Vec<SlideEntry> = []
+    let entries = arch.entries()
+    let idx = 0u64
+    while idx < entries.len() {
+        if parse_slide_number(entries[idx].path) is .Some(n) {
+            slides.push(SlideEntry { num: n, index: idx })
+        }
+        idx = idx + 1
+    }
+    if slides.is_empty() {
+        fail Error.Invalid("PowerPoint has no readable slides")
+    }
+    if slides.len() > opts.max_slides {
+        fail Error.TooLarge("PowerPoint has too many slides (${slides.len()} > ${opts.max_slides})")
+    }
+
+    sort_slides(mut slides)
+
+    let segments: Vec<Segment> = []
+    let expanded = 0u64
+    for s in slides {
+        let remaining = if opts.max_bytes > expanded { opts.max_bytes - expanded } else { 0u64 }
+        let slide_opts = zip_options(remaining)
+        let xml_bytes = try {
+            arch.bytes_at(s.index, slide_opts)?
+        } catch {
+            _ => fail Error.TooLarge("PowerPoint slide ${s.num} could not be read or exceeds size limit")
+        }
+        expanded = expanded + xml_bytes.len()
+        if expanded > opts.max_bytes {
+            fail Error.TooLarge("PowerPoint is too large to process")
+        }
+        let text = extract_xml_text_runs(xml_bytes, "t", opts.normalize)?
+        segments.push(Segment { page: .Some(s.num), text: move text })
+    }
+
+    Document {
+        format: .Pptx
+        segments: move segments
+        rows: []
+    }
+}
+
+pub fn extract_xlsx(data: [u8], opts: Options) -> Document fails { Error } {
+    let zopts = zip_options(opts.max_bytes)
+    let arch = try {
+        zip.Archive.from_bytes_with(data, zopts)?
+    } catch {
+        _ => fail Error.Invalid("Excel file is not a valid ZIP archive")
+    }
+
+    let shared: Vec<str> = []
+    if arch.find("xl/sharedStrings.xml") is .Some(ss_idx) {
+        let ss_bytes = try {
+            arch.bytes_at(ss_idx, zopts)?
+        } catch {
+            _ => fail Error.Invalid("Excel sharedStrings.xml could not be read")
+        }
+        shared = parse_shared_strings(ss_bytes)?
+    }
+
+    let sheet_idx: Option<u64> = arch.find("xl/worksheets/sheet1.xml")
+    if sheet_idx is .None {
+        let entries = arch.entries()
+        let i = 0u64
+        while i < entries.len() {
+            if entries[i].path.starts_with("xl/worksheets/sheet") && entries[i].path.ends_with(".xml") {
+                sheet_idx = .Some(i)
+                break
+            }
+            i = i + 1
+        }
+    }
+    let .Some(idx) = sheet_idx else {
+        fail Error.Invalid("Excel workbook has no readable worksheet")
+    }
+
+    let sheet_bytes = try {
+        arch.bytes_at(idx, zopts)?
+    } catch {
+        _ => fail Error.Invalid("Excel worksheet could not be read or exceeds size limit")
+    }
+
+    let rows = parse_xlsx_sheet(sheet_bytes, shared)?
+    let text = rows_to_plain_text(rows, opts.normalize)
+    Document {
+        format: .Xlsx
+        segments: [Segment { page: .Some(1), text: move text }]
+        rows: move rows
+    }
+}
+
+priv fn zip_options(max_bytes: u64) -> zip.Options {
+    zip.Options {
+        max_entry_bytes: max_bytes
+        max_inflated_bytes: max_bytes
+        max_inflate_bytes: max_bytes
+    }
+}
+
+priv fn extract_xml_text_runs(source: [u8], tag_name: str, normalize: bool) -> str fails { Error } {
+    let scanner = xml.Scanner.new()
+    scanner.push(source)
+    scanner.finish()
+
+    let out = std.bytes.Bytes.new()
+    let inside = false
+    let need_sep = false
+
+    loop {
+        let step = try {
+            scanner.next()?
+        } catch {
+            _ => fail Error.Invalid("XML content is malformed")
+        }
+        match step {
+            .Eof => break
+            .NeedMore => break
+            .Token { token } => {
+                let buf = scanner.buffer()
+                match token.kind {
+                    .StartTag => {
+                        if token.named(buf, tag_name) {
+                            inside = true
+                        }
+                    }
+                    .EndTag => {
+                        if token.named(buf, tag_name) {
+                            inside = false
+                            need_sep = true
+                        }
+                    }
+                    .Text => {
+                        if inside {
+                            let decoded = xml.decode(token.content(buf))
+                            if !decoded.is_empty() {
+                                if need_sep && !out.is_empty() {
+                                    out.push_byte(' ')
+                                }
+                                need_sep = false
+                                out.push_str(decoded)
+                            }
+                        }
+                    }
+                    .Cdata => {
+                        if inside {
+                            let raw = bytes_to_str_lossy(token.content(buf))
+                            if !raw.is_empty() {
+                                if need_sep && !out.is_empty() {
+                                    out.push_byte(' ')
+                                }
+                                need_sep = false
+                                out.push_str(raw)
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    let text = bytes_to_str_lossy(out.view_of())
+    if normalize { normalize_whitespace(text) } else { strip_nul(text) }
+}
+
+priv fn parse_shared_strings(source: [u8]) -> Vec<str> fails { Error } {
+    let scanner = xml.Scanner.new()
+    scanner.push(source)
+    scanner.finish()
+
+    let strings: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_si = false
+    let in_t = false
+
+    loop {
+        let step = try { scanner.next()? } catch { _ => fail Error.Invalid("Excel sharedStrings.xml is malformed") }
+        match step {
+            .Eof => break
+            .NeedMore => break
+            .Token { token } => {
+                let buf = scanner.buffer()
+                match token.kind {
+                    .StartTag => {
+                        if token.named(buf, "si") {
+                            in_si = true
+                            cur.clear()
+                        } else if in_si && token.named(buf, "t") {
+                            in_t = true
+                        }
+                    }
+                    .EndTag => {
+                        if token.named(buf, "si") {
+                            strings.push(bytes_to_str_lossy(cur.view_of()))
+                            in_si = false
+                            in_t = false
+                        } else if token.named(buf, "t") {
+                            in_t = false
+                        }
+                    }
+                    .Text => {
+                        if in_si && in_t {
+                            cur.push_str(xml.decode(token.content(buf)))
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    strings
+}
+
+priv fn parse_xlsx_sheet(source: [u8], shared: Vec<str>) -> Vec<Vec<str>> fails { Error } {
+    let scanner = xml.Scanner.new()
+    scanner.push(source)
+    scanner.finish()
+
+    let rows: Vec<Vec<str>> = []
+    let cur_row: Vec<str> = []
+    let cur_val = std.bytes.Bytes.new()
+    let in_row = false
+    let in_cell = false
+    let cell_type = ""
+    let in_v = false
+    let in_t = false
+
+    loop {
+        let step = try { scanner.next()? } catch { _ => fail Error.Invalid("Excel worksheet XML is malformed") }
+        match step {
+            .Eof => break
+            .NeedMore => break
+            .Token { token } => {
+                let buf = scanner.buffer()
+                match token.kind {
+                    .StartTag => {
+                        if token.named(buf, "row") {
+                            in_row = true
+                            cur_row = []
+                        } else if in_row && token.named(buf, "c") {
+                            in_cell = true
+                            cur_val.clear()
+                            cell_type = match token.attr(buf, "t") {
+                                .Some(a) => a.value(buf)
+                                .None => ""
+                            }
+                        } else if in_cell && token.named(buf, "v") {
+                            in_v = true
+                        } else if in_cell && token.named(buf, "t") {
+                            in_t = true
+                        }
+                    }
+                    .EmptyTag => {
+                        if in_row && token.named(buf, "c") {
+                            cur_row.push("")
+                        }
+                    }
+                    .EndTag => {
+                        if token.named(buf, "row") {
+                            if !cur_row.is_empty() {
+                                rows.push(move cur_row)
+                                cur_row = []
+                            }
+                            in_row = false
+                        } else if token.named(buf, "c") {
+                            let raw_str = bytes_to_str_lossy(cur_val.view_of())
+                            let resolved = if cell_type == "s" {
+                                match parse_u64_ascii(raw_str) {
+                                    .Some(idx) => if idx < shared.len() { shared[idx].clone() } else { "" }
+                                    .None => raw_str
+                                }
+                            } else {
+                                raw_str
+                            }
+                            cur_row.push(move resolved)
+                            in_cell = false
+                            in_v = false
+                            in_t = false
+                        } else if token.named(buf, "v") {
+                            in_v = false
+                        } else if token.named(buf, "t") {
+                            in_t = false
+                        }
+                    }
+                    .Text => {
+                        if in_cell && (in_v || in_t) {
+                            cur_val.push_str(xml.decode(token.content(buf)))
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    rows
+}
+
+priv fn parse_slide_number(path: str) -> Option<u64> {
+    if !path.starts_with("ppt/slides/slide") || !path.ends_with(".xml") {
+        return .None
+    }
+    let prefix_len = 16u64
+    let suffix_len = 4u64
+    if path.len() <= prefix_len + suffix_len {
+        return .None
+    }
+    let digits = path[prefix_len..path.len() - suffix_len].clone()
+    parse_u64_ascii(digits)
+}
+
+priv fn parse_u64_ascii(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let val = 0u64
+    let i = 0u64
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch < '0' || ch > '9' { return .None }
+        val = val * 10 + (ch - '0').to_u64()
+        i = i + 1
+    }
+    .Some(val)
+}
+
+priv fn sort_slides(mut slides: Vec<SlideEntry>) {
+    let i = 1u64
+    while i < slides.len() {
+        let j = i
+        while j > 0 && slides[j - 1].num > slides[j].num {
+            let tmp_num = slides[j - 1].num
+            let tmp_idx = slides[j - 1].index
+            slides[j - 1].num = slides[j].num
+            slides[j - 1].index = slides[j].index
+            slides[j].num = tmp_num
+            slides[j].index = tmp_idx
+            j = j - 1
+        }
+        i = i + 1
+    }
+}
+
+pub fn rows_to_plain_text(rows: Vec<Vec<str>>, normalize: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    let r = 0u64
+    while r < rows.len() {
+        if r > 0 { out.push_byte('\n') }
+        let c = 0u64
+        while c < rows[r].len() {
+            if c > 0 { out.push_byte('\t') }
+            out.push_str(rows[r][c])
+            c = c + 1
+        }
+        r = r + 1
+    }
+    let s = bytes_to_str_lossy(out.view_of())
+    if normalize { normalize_whitespace(s) } else { s }
+}

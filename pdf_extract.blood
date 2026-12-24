@@ -1,0 +1,49 @@
+namespace fang
+
+pub fn extract_pdf(data: [u8], opts: Options) -> Document fails { Error } {
+    let doc = try {
+        pdf.parse_doc(data)?
+    } catch {
+        e => fail Error.Invalid("PDF is invalid: ${pdf.format_pdf_error(e)}")
+    }
+    let pages = try {
+        pdf.collect_pages(data, mut doc)?
+    } catch {
+        e => fail Error.Invalid("PDF pages could not be read: ${pdf.format_pdf_error(e)}")
+    }
+    if pages.len() > opts.max_pages {
+        fail Error.TooLarge("PDF has too many pages (${pages.len()} > ${opts.max_pages})")
+    }
+    let raw = std.bytes.Bytes.new()
+    try {
+        pdf.extract_all_text_with_limits(data, mut doc, pages, mut raw, opts.max_bytes, opts.max_bytes)?
+    } catch {
+        e => fail Error.Invalid("PDF text extraction failed: ${pdf.format_pdf_error(e)}")
+    }
+
+    let bytes = raw.view_of()
+    let segments: Vec<Segment> = []
+    let page_num = 1u64
+    let start = 0u64
+    let i = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 0x0cu8 {
+            let chunk = decode_text(bytes[start..i])
+            let text = if opts.normalize { normalize_whitespace(chunk) } else { strip_nul(chunk) }
+            segments.push(Segment { page: .Some(page_num), text: move text })
+            page_num = page_num + 1
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if start < bytes.len() {
+        let chunk = decode_text(bytes[start..bytes.len()])
+        let text = if opts.normalize { normalize_whitespace(chunk) } else { strip_nul(chunk) }
+        segments.push(Segment { page: .Some(page_num), text: move text })
+    }
+    Document {
+        format: .Pdf
+        segments: move segments
+        rows: []
+    }
+}
