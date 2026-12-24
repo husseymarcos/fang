@@ -21,15 +21,17 @@ priv enum OutMode {
 fn save(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Truncate)?
     defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+    let b: [u8] = text
+    std.sys.Fs.write_all(fd, b)?
 }
 
 fn parse_u64_flag(val: str) -> Option<u64> {
-    if val.is_empty() { return .None }
+    let b: [u8] = val
+    if b.is_empty() { return .None }
     let out = 0u64
     let i = 0u64
-    while i < val.len() {
-        let ch = val.byte(i)
+    while i < b.len() {
+        let ch = b[i]
         if ch < '0' || ch > '9' { return .None }
         out = out * 10 + (ch - '0').to_u64()
         i = i + 1
@@ -38,7 +40,7 @@ fn parse_u64_flag(val: str) -> Option<u64> {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         let input = ""
         let output = ""
@@ -111,13 +113,26 @@ pub fn main() -> u8 {
                 while std.sys.Stdio.read_in(mut b)? > 0 {}
                 extract(b.view_of(), opts)?
             } else {
-                let data = std.sys.Fs.read(input)?
-                extract(data, opts)?
+                let mapped: Option<std.ReadMap> = try {
+                    Option.Some(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(input))?)
+                } catch {
+                    std.sys.IoError { .. } => Option.None
+                }
+                match move mapped {
+                    .Some(m) => {
+                        defer try { m.close()? } catch { _ => () }
+                        extract(m.view_of(), opts)?
+                    }
+                    .None => {
+                        let data = std.sys.Fs.read(input)?
+                        extract(data, opts)?
+                    }
+                }
             }
             let rendered = match mode {
-                .Markdown => render_markdown(doc)
+                .Markdown => render_markdown_parallel(doc)
                 .Json => render_json(doc)
-                .Csv => render_csv(doc)
+                .Csv => render_csv_parallel(doc)
             }
             if output.is_empty() {
                 std.sys.Stdio.write_out(rendered)?

@@ -1,42 +1,170 @@
 namespace fang
 
-pub fn extract_csv_doc(data: [u8], opts: Options) -> Document fails { Error } {
-    let text = decode_text(data)
-    let bytes = std.bytes.of_str(text)
-    let delim = detect_delimiter(bytes)
-    let copts = csv.Options { delimiter: delim }
+const CSV_PARALLEL_BYTES: u64 = 262_144
+const CSV_PART_ROWS: u64 = 4_096
 
-    let cursor = csv.Cursor.new(0, 1)
-    let rec = csv.OwnedRecord.new()
-    let rows: Vec<Vec<str>> = []
+pub fn extract_csv_doc(data: [u8], opts: Options) -> Document needs { std.tasks.Tasks } fails { Error } {
+    let start = 0u64
+    if data.len() >= 3 && data[0] == 0xefu8 && data[1] == 0xbbu8 && data[2] == 0xbfu8 {
+        start = 3
+    }
+    let slice = data[start..data.len()]
+    let valid_utf8 = try {
+        std.bytes.validate_utf8(slice)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+
+    let table = if valid_utf8 {
+        parse_csv_bytes(slice)?
+    } else {
+        let transcoded = std.bytes.Bytes.with_capacity(slice.len() + slice.len() / 4)
+        transcode_cp1252_into(mut transcoded, slice)
+        parse_csv_bytes(transcoded.view_of())?
+    }
+
+    Document {
+        format: .Csv
+        segments: []
+        table: move table
+    }
+}
+
+priv fn parse_csv_bytes(bytes: [u8]) -> Table needs { std.tasks.Tasks } fails { Error } {
+    let delim = detect_delimiter(bytes)
+    let copts = csv.Options { delimiter: delim, track_lines: false }
+    if bytes.len() < CSV_PARALLEL_BYTES {
+        return parse_csv_chunk(bytes, 0, bytes.len(), copts)?
+    }
+    let at: Vec<u64> = []
+    let indexed = try {
+        csv.index_rows_prefix(bytes, 0, 1, copts, true, CSV_PART_ROWS, 0, 0, mut at)?
+        true
+    } catch {
+        _ => false
+    }
+    if !indexed || at.len() < 2 {
+        return parse_csv_chunk(bytes, 0, bytes.len(), copts)?
+    }
+
+    let ids = [k for k in 0u64..at.len()]
+    let parts = std.tasks.par_map_dynamic(ids, 1) { k =>
+        let chunk_start = at[k]
+        let chunk_end = if k + 1 < at.len() { at[k + 1] } else { bytes.len() }
+        try {
+            Option.Some(parse_csv_chunk(bytes, chunk_start, chunk_end, copts)?)
+        } catch {
+            _ => Option.None
+        }
+    }
+
+    let total_bytes = 0u64
+    let total_cells = 0u64
+    let total_rows = 0u64
+    let max_cols = 0u64
+    for part_opt in parts {
+        let .Some(p) = part_opt else {
+            return parse_csv_chunk(bytes, 0, bytes.len(), copts)?
+        }
+        total_bytes = total_bytes + p.data.len()
+        total_cells = total_cells + p.cell_ends.len()
+        total_rows = total_rows + p.row_ends.len()
+        if p.max_cols > max_cols { max_cols = p.max_cols }
+    }
+
+    let merged_data = std.bytes.Bytes.with_capacity(total_bytes)
+    let merged_cells: Vec<u64> = Vec.with_capacity(total_cells)
+    let merged_rows: Vec<u64> = Vec.with_capacity(total_rows)
+    let byte_base = 0u64
+    let cell_base = 0u64
+
+    for part_opt in parts {
+        let .Some(p) = part_opt else { continue }
+        merged_data.push_bytes(p.data.view_of())
+        let ci = 0u64
+        while ci < p.cell_ends.len() {
+            merged_cells.push(byte_base + p.cell_ends[ci])
+            ci = ci + 1
+        }
+        let ri = 0u64
+        while ri < p.row_ends.len() {
+            merged_rows.push(cell_base + p.row_ends[ri])
+            ri = ri + 1
+        }
+        byte_base = byte_base + p.data.len()
+        cell_base = cell_base + p.cell_ends.len()
+    }
+
+    Table {
+        data: move merged_data
+        cell_ends: move merged_cells
+        row_ends: move merged_rows
+        max_cols: max_cols
+    }
+}
+
+priv fn parse_csv_chunk(bytes: [u8], start: u64, end: u64, copts: csv.Options) -> Table fails { Error } {
+    let slice = bytes[0..end]
+    let est_bytes = end - start
+    let out_data = std.bytes.Bytes.with_capacity(est_bytes)
+    let cell_ends: Vec<u64> = Vec.with_capacity(est_bytes / 12 + 16)
+    let row_ends: Vec<u64> = Vec.with_capacity(est_bytes / 64 + 8)
+    let max_cols = 0u64
+
+    let cursor = csv.Cursor.new(start, 1)
+    let spans: Vec<csv.FieldSpan> = []
 
     loop {
         let next = try {
-            cursor.next_record(bytes, copts, mut rec)?
+            cursor.next_row(slice, copts, mut spans)?
         } catch {
             _ => fail Error.Invalid("CSV could not be parsed")
         }
         match next {
             .None => break
             .Some(_) => {
-                if rec.is_empty() { continue }
-                let row: Vec<str> = []
+                if spans.is_empty() { continue }
+                let count = spans.len()
+                if count > max_cols { max_cols = count }
                 let i = 0u64
-                while i < rec.len() {
-                    row.push(bytes_to_str_lossy(rec.field(i)))
+                while i < count {
+                    let sp = spans[i]
+                    let field = sp.slice(slice)
+                    match sp.quoting {
+                        .Escaped => push_unescaped_csv_quotes(mut out_data, field, copts.quote)
+                        _ => out_data.push_bytes(field)
+                    }
+                    cell_ends.push(out_data.len())
                     i = i + 1
                 }
-                rows.push(move row)
+                row_ends.push(cell_ends.len())
             }
         }
     }
 
-    let plain = rows_to_plain_text(rows, opts.normalize)
-    Document {
-        format: .Csv
-        segments: [Segment { page: .None, text: move plain }]
-        rows: move rows
+    Table {
+        data: move out_data
+        cell_ends: move cell_ends
+        row_ends: move row_ends
+        max_cols: max_cols
     }
+}
+
+priv fn push_unescaped_csv_quotes(mut out: std.bytes.Bytes, field: [u8], quote: u8) {
+    let start = 0u64
+    let i = 0u64
+    let len = field.len()
+    while i < len {
+        if field[i] == quote && i + 1 < len && field[i + 1] == quote {
+            out.push_bytes(field[start..i + 1])
+            i = i + 2
+            start = i
+        } else {
+            i = i + 1
+        }
+    }
+    if start < len { out.push_bytes(field[start..len]) }
 }
 
 priv fn detect_delimiter(bytes: [u8]) -> u8 {

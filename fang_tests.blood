@@ -22,73 +22,81 @@ test "normalizes whitespace and strips NUL" {
 }
 
 test "extracts CSV with semicolon auto-detection and renders markdown and csv" {
-    let raw = std.bytes.of_str("SKU;Name;Price\nA1;Beam 230;1200\nA2;Wash, Mini;850\n")
-    let doc = extract(raw, Options { filename: "prices.csv" })?
-    assert doc.format == Format.Csv
-    assert doc.rows.len() == 3
-    assert doc.rows[2][1] == "Wash, Mini"
-    let md = render_markdown(doc)
-    assert md.contains("| SKU | Name | Price |")
-    assert md.contains("| --- | --- | --- |")
-    let csv_out = render_csv(doc)
-    assert csv_out.contains("\"Wash, Mini\"")
+    provide { std.tasks.PoolTasks } {
+        let raw = std.bytes.of_str("SKU;Name;Price\nA1;Beam 230;1200\nA2;\"Wash, \"\"Mini\"\"\";850\n")
+        let doc = extract(raw, Options { filename: "prices.csv" })?
+        assert doc.format == Format.Csv
+        assert doc.table.row_count() == 3
+        assert doc.table.cell_str(2, 1) == "Wash, \"Mini\""
+        let md = render_markdown(doc)
+        assert md.contains("| SKU | Name | Price |")
+        assert md.contains("| --- | --- | --- |")
+        let csv_out = render_csv(doc)
+        assert csv_out.contains("\"Wash, \"\"Mini\"\"\"")
+    }
 }
 
 test "extracts DOCX from zip archive" {
-    let arch = zip.Archive.new()
-    let xml_body = "<?xml version=\"1.0\"?><w:document><w:body><w:p><w:r><w:t>Hello</w:t></w:r><w:r><w:t>World &amp; Friends</w:t></w:r></w:p></w:body></w:document>"
-    arch.put("word/document.xml", std.bytes.of_str(xml_body), .Deflated)?
-    let bytes = arch.to_bytes()
+    provide { std.tasks.PoolTasks } {
+        let arch = zip.Archive.new()
+        let xml_body = "<?xml version=\"1.0\"?><w:document><w:body><w:p><w:r><w:t>Hello</w:t></w:r><w:r><w:t>World &amp; Friends</w:t></w:r></w:p></w:body></w:document>"
+        arch.put("word/document.xml", std.bytes.of_str(xml_body), .Deflated)?
+        let bytes = arch.to_bytes()
 
-    let doc = extract(bytes, Options {})?
-    assert doc.format == Format.Docx
-    assert doc.segments.len() == 1
-    assert doc.segments[0].text == "Hello World & Friends"
+        let doc = extract(bytes, Options {})?
+        assert doc.format == Format.Docx
+        assert doc.segments.len() == 1
+        assert doc.segments[0].text == "Hello World & Friends"
+    }
 }
 
 test "extracts PPTX slides in numerical order and enforces slide limit" {
-    let arch = zip.Archive.new()
-    arch.put("ppt/slides/slide10.xml", std.bytes.of_str("<p:sld><a:t>Tenth</a:t></p:sld>"), .Deflated)?
-    arch.put("ppt/slides/slide2.xml", std.bytes.of_str("<p:sld><a:t>Second</a:t></p:sld>"), .Deflated)?
-    arch.put("ppt/slides/slide1.xml", std.bytes.of_str("<p:sld><a:t>First</a:t></p:sld>"), .Deflated)?
-    let bytes = arch.to_bytes()
+    provide { std.tasks.PoolTasks } {
+        let arch = zip.Archive.new()
+        arch.put("ppt/slides/slide10.xml", std.bytes.of_str("<p:sld><a:t>Tenth</a:t></p:sld>"), .Deflated)?
+        arch.put("ppt/slides/slide2.xml", std.bytes.of_str("<p:sld><a:t>Second</a:t></p:sld>"), .Deflated)?
+        arch.put("ppt/slides/slide1.xml", std.bytes.of_str("<p:sld><a:t>First</a:t></p:sld>"), .Deflated)?
+        let bytes = arch.to_bytes()
 
-    let doc = extract(bytes, Options {})?
-    assert doc.format == Format.Pptx
-    assert doc.segments.len() == 3
-    assert doc.segments[0].page == .Some(1u64)
-    assert doc.segments[0].text == "First"
-    assert doc.segments[1].page == .Some(2u64)
-    assert doc.segments[1].text == "Second"
-    assert doc.segments[2].page == .Some(10u64)
-    assert doc.segments[2].text == "Tenth"
+        let doc = extract(bytes, Options {})?
+        assert doc.format == Format.Pptx
+        assert doc.segments.len() == 3
+        assert doc.segments[0].page == .Some(1u64)
+        assert doc.segments[0].text == "First"
+        assert doc.segments[1].page == .Some(2u64)
+        assert doc.segments[1].text == "Second"
+        assert doc.segments[2].page == .Some(10u64)
+        assert doc.segments[2].text == "Tenth"
 
-    let json = render_json(doc)
-    assert json.contains("{\"page\":1,\"text\":\"First\"}")
+        let json = render_json(doc)
+        assert json.contains("{\"page\":1,\"text\":\"First\"}")
 
-    let rejected = try {
-        let _ = extract(bytes, Options { max_slides: 2 })?
-        false
-    } catch {
-        Error.TooLarge(_) => true
-        _ => false
+        let rejected = try {
+            let _ = extract(bytes, Options { max_slides: 2 })?
+            false
+        } catch {
+            Error.TooLarge(_) => true
+            _ => false
+        }
+        assert rejected
     }
-    assert rejected
 }
 
 test "extracts XLSX with shared strings and inline values" {
-    let arch = zip.Archive.new()
-    let ss = "<sst><si><t>SKU</t></si><si><t>Product</t></si><si><t>Lamp &amp; Stand</t></si></sst>"
-    let sheet = "<worksheet><sheetData><row><c t=\"s\"><v>0</v></c><c t=\"s\"><v>1</v></c><c><v>100</v></c></row><row><c t=\"inlineStr\"><is><t>B-01</t></is></c><c t=\"s\"><v>2</v></c><c><v>250</v></c></row></sheetData></worksheet>"
-    arch.put("xl/sharedStrings.xml", std.bytes.of_str(ss), .Deflated)?
-    arch.put("xl/worksheets/sheet1.xml", std.bytes.of_str(sheet), .Deflated)?
-    let bytes = arch.to_bytes()
+    provide { std.tasks.PoolTasks } {
+        let arch = zip.Archive.new()
+        let ss = "<sst><si><t>SKU</t></si><si><t>Product</t></si><si><t>Lamp &amp; Stand</t></si></sst>"
+        let sheet = "<worksheet><sheetData><row><c t=\"s\"><v>0</v></c><c t=\"s\"><v>1</v></c><c><v>100</v></c></row><row><c t=\"inlineStr\"><is><t>B-01</t></is></c><c t=\"s\"><v>2</v></c><c><v>250</v></c></row></sheetData></worksheet>"
+        arch.put("xl/sharedStrings.xml", std.bytes.of_str(ss), .Deflated)?
+        arch.put("xl/worksheets/sheet1.xml", std.bytes.of_str(sheet), .Deflated)?
+        let bytes = arch.to_bytes()
 
-    let doc = extract(bytes, Options {})?
-    assert doc.format == Format.Xlsx
-    assert doc.rows.len() == 2
-    assert doc.rows[0][0] == "SKU"
-    assert doc.rows[1][0] == "B-01"
-    assert doc.rows[1][1] == "Lamp & Stand"
-    assert doc.rows[1][2] == "250"
+        let doc = extract(bytes, Options {})?
+        assert doc.format == Format.Xlsx
+        assert doc.table.row_count() == 2
+        assert doc.table.cell_str(0, 0) == "SKU"
+        assert doc.table.cell_str(1, 0) == "B-01"
+        assert doc.table.cell_str(1, 1) == "Lamp & Stand"
+        assert doc.table.cell_str(1, 2) == "250"
+    }
 }

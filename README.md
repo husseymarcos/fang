@@ -27,7 +27,7 @@ memory. No Python, no Poppler, no Node, no WebAssembly—one ~610 KB native bina
 
 ```sh
 git clone https://github.com/husseymarcos/fang && cd fang
-blood build --release -o ~/.local/bin/fang
+blood build --release --lto thin --opt 3 -o ~/.local/bin/fang
 ```
 
 ## Options
@@ -48,7 +48,7 @@ Use `-` as the file to read standard input.
 ## As a library
 
 ```sh
-blood pkg add github:husseymarcos/fang@v0.1.0
+blood pkg add github:husseymarcos/fang@v0.1.0 --caps .Scheduler
 ```
 
 ```blood
@@ -60,17 +60,24 @@ let md = fang.render_markdown(doc)
 let json = fang.render_json(doc)
 ```
 
+`extract` parallelizes large PPTX, XLSX and CSV files across cores, which is what the `.Scheduler`
+permission is for. Call it inside `provide { std.tasks.PoolTasks }`.
+
 ## Speed
 
-Whole command, from reading the file to printing JSON segments, on a Linux x86_64 server:
+Whole command, from reading the file to printing output, on a Linux x86_64 server:
 
-| Fixture | Ruby (`pdf-reader` / `rubyzip` + `nokogiri`) | Fang |
+| Workload | Ruby (`pdf-reader` / `rubyzip` + `nokogiri`) | Fang |
 |---|---|---|
-| Lecture PDF (long_lecture.pdf) | 1,078 ms | **3.3 ms** |
-| Lecture deck (20-slide PPTX) | 798 ms | **3.1 ms** |
+| Lecture PDF (`long_lecture.pdf`, JSON) | 1,078 ms | **3.3 ms** |
+| Lecture deck (20-slide PPTX, JSON) | 798 ms | **3.1 ms** |
+| 500-page PDF (JSON, 834 KB out) | — | **12–16 ms** |
+| 200-slide PPTX (JSON, 458 KB out) | — | **8–13 ms** |
+| 50,000-row XLSX (CSV, 2.5 MB out) | — | **58–72 ms** |
+| 100,000-row CSV (Markdown, 6.3 MB out) | — | **65–83 ms** |
 
-Median of 10 runs for Fang and 5 runs for Ruby (`bundle exec`). Most of the difference is zero
-interpreter startup and native ZIP/XML/PDF parsing in a 610 KB binary.
+Zero-copy `mmap` file reading, flat zero-per-cell-allocation tables, single-pass OOXML/CSV byte
+scanners, and multi-core `PoolTasks` parsing and rendering in a single ~888 KB native binary.
 
 ## Limits
 

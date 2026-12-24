@@ -14,7 +14,7 @@ pub fn extract_pdf(data: [u8], opts: Options) -> Document fails { Error } {
     if pages.len() > opts.max_pages {
         fail Error.TooLarge("PDF has too many pages (${pages.len()} > ${opts.max_pages})")
     }
-    let raw = std.bytes.Bytes.new()
+    let raw = std.bytes.Bytes.with_capacity(data.len() / 2 + 64)
     try {
         pdf.extract_all_text_with_limits(data, mut doc, pages, mut raw, opts.max_bytes, opts.max_bytes)?
     } catch {
@@ -22,28 +22,28 @@ pub fn extract_pdf(data: [u8], opts: Options) -> Document fails { Error } {
     }
 
     let bytes = raw.view_of()
-    let segments: Vec<Segment> = []
+    let segments: Vec<Segment> = Vec.with_capacity(pages.len())
     let page_num = 1u64
     let start = 0u64
     let i = 0u64
     while i < bytes.len() {
         if bytes[i] == 0x0cu8 {
-            let chunk = decode_text(bytes[start..i])
-            let text = if opts.normalize { normalize_whitespace(chunk) } else { strip_nul(chunk) }
-            segments.push(Segment { page: .Some(page_num), text: move text })
+            let out = std.bytes.Bytes.with_capacity(i - start)
+            decode_and_normalize_into(mut out, bytes[start..i], opts.normalize)
+            segments.push(Segment { page: .Some(page_num), text: out.into_str_lossy() })
             page_num = page_num + 1
             start = i + 1
         }
         i = i + 1
     }
     if start < bytes.len() {
-        let chunk = decode_text(bytes[start..bytes.len()])
-        let text = if opts.normalize { normalize_whitespace(chunk) } else { strip_nul(chunk) }
-        segments.push(Segment { page: .Some(page_num), text: move text })
+        let out = std.bytes.Bytes.with_capacity(bytes.len() - start)
+        decode_and_normalize_into(mut out, bytes[start..bytes.len()], opts.normalize)
+        segments.push(Segment { page: .Some(page_num), text: out.into_str_lossy() })
     }
     Document {
         format: .Pdf
         segments: move segments
-        rows: []
+        table: Table.empty()
     }
 }

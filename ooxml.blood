@@ -1,8 +1,14 @@
 namespace fang
 
+@derive(Copy)
 priv struct SlideEntry {
     num: u64
     index: u64
+}
+
+priv struct FlatStrings {
+    data: std.bytes.Bytes
+    ends: Vec<u64>
 }
 
 pub fn detect_ooxml(data: [u8]) -> Format {
@@ -39,11 +45,11 @@ pub fn extract_docx(data: [u8], opts: Options) -> Document fails { Error } {
     Document {
         format: .Docx
         segments: [Segment { page: .None, text: move text }]
-        rows: []
+        table: Table.empty()
     }
 }
 
-pub fn extract_pptx(data: [u8], opts: Options) -> Document fails { Error } {
+pub fn extract_pptx(data: [u8], opts: Options) -> Document needs { std.tasks.Tasks } fails { Error } {
     let zopts = zip_options(opts.max_bytes)
     let arch = try {
         zip.Archive.from_bytes_with(data, zopts)?
@@ -69,32 +75,73 @@ pub fn extract_pptx(data: [u8], opts: Options) -> Document fails { Error } {
 
     sort_slides(mut slides)
 
-    let segments: Vec<Segment> = []
+    let max_bytes = opts.max_bytes
+    let normalize = opts.normalize
+    let slide_count = slides.len()
+
+    // Extract slides in parallel when there are enough to amortize worker dispatch.
+    if slide_count >= 8 {
+        let indices = [k for k in 0u64..slide_count]
+        let results = std.tasks.par_map_dynamic(indices, 4) { k =>
+            let s = slides[k]
+            let slide_opts = zip_options(max_bytes)
+            try {
+                let xml_bytes = arch.bytes_at(s.index, slide_opts)?
+                let len = xml_bytes.len()
+                let text = extract_xml_text_runs(xml_bytes, "t", normalize)?
+                Option.Some((s.num, len, move text))
+            } catch {
+                _ => Option.None
+            }
+        }
+        let segments: Vec<Segment> = Vec.with_capacity(slide_count)
+        let expanded = 0u64
+        for item in results {
+            let .Some((num, len, text)) = move item else {
+                fail Error.TooLarge("PowerPoint slide could not be read or exceeds size limit")
+            }
+            expanded = expanded + len
+            if expanded > max_bytes {
+                fail Error.TooLarge("PowerPoint is too large to process")
+            }
+            segments.push(Segment { page: .Some(num), text: move text })
+        }
+        return Document {
+            format: .Pptx
+            segments: move segments
+            table: Table.empty()
+        }
+    }
+
+    let segments: Vec<Segment> = Vec.with_capacity(slide_count)
     let expanded = 0u64
+    let scratch = zip.DecodeScratch.new()
+    let buf: Vec<u8> = []
     for s in slides {
-        let remaining = if opts.max_bytes > expanded { opts.max_bytes - expanded } else { 0u64 }
+        let remaining = if max_bytes > expanded { max_bytes - expanded } else { 0u64 }
         let slide_opts = zip_options(remaining)
-        let xml_bytes = try {
-            arch.bytes_at(s.index, slide_opts)?
+        buf.clear()
+        let added = try {
+            arch.bytes_at_into(s.index, slide_opts, mut scratch, mut buf)?
         } catch {
             _ => fail Error.TooLarge("PowerPoint slide ${s.num} could not be read or exceeds size limit")
         }
-        expanded = expanded + xml_bytes.len()
-        if expanded > opts.max_bytes {
+        expanded = expanded + added
+        if expanded > max_bytes {
             fail Error.TooLarge("PowerPoint is too large to process")
         }
-        let text = extract_xml_text_runs(xml_bytes, "t", opts.normalize)?
+        let text = extract_xml_text_runs(buf, "t", normalize)?
         segments.push(Segment { page: .Some(s.num), text: move text })
     }
 
     Document {
         format: .Pptx
         segments: move segments
-        rows: []
+        table: Table.empty()
     }
 }
 
-pub fn extract_xlsx(data: [u8], opts: Options) -> Document fails { Error } {
+pub fn extract_xlsx(data: [u8], opts: Options) -> Document needs { std.tasks.Tasks } fails { Error } {
     let zopts = zip_options(opts.max_bytes)
     let arch = try {
         zip.Archive.from_bytes_with(data, zopts)?
@@ -102,14 +149,14 @@ pub fn extract_xlsx(data: [u8], opts: Options) -> Document fails { Error } {
         _ => fail Error.Invalid("Excel file is not a valid ZIP archive")
     }
 
-    let shared: Vec<str> = []
+    let shared = FlatStrings { data: std.bytes.Bytes.new(), ends: [] }
     if arch.find("xl/sharedStrings.xml") is .Some(ss_idx) {
         let ss_bytes = try {
             arch.bytes_at(ss_idx, zopts)?
         } catch {
             _ => fail Error.Invalid("Excel sharedStrings.xml could not be read")
         }
-        shared = parse_shared_strings(ss_bytes)?
+        shared = parse_shared_strings_flat(ss_bytes)
     }
 
     let sheet_idx: Option<u64> = arch.find("xl/worksheets/sheet1.xml")
@@ -134,12 +181,11 @@ pub fn extract_xlsx(data: [u8], opts: Options) -> Document fails { Error } {
         _ => fail Error.Invalid("Excel worksheet could not be read or exceeds size limit")
     }
 
-    let rows = parse_xlsx_sheet(sheet_bytes, shared)?
-    let text = rows_to_plain_text(rows, opts.normalize)
+    let table = parse_xlsx_sheet_parallel(sheet_bytes, shared)
     Document {
         format: .Xlsx
-        segments: [Segment { page: .Some(1), text: move text }]
-        rows: move rows
+        segments: []
+        table: move table
     }
 }
 
@@ -151,12 +197,29 @@ priv fn zip_options(max_bytes: u64) -> zip.Options {
     }
 }
 
+priv fn push_xml_decoded_fast(mut out: std.bytes.Bytes, slice: [u8]) {
+    let i = 0u64
+    let has_amp = false
+    while i < slice.len() {
+        if slice[i] == '&' {
+            has_amp = true
+            break
+        }
+        i = i + 1
+    }
+    if !has_amp {
+        out.push_bytes(slice)
+    } else {
+        xml.decode_into(slice, mut out)
+    }
+}
+
 priv fn extract_xml_text_runs(source: [u8], tag_name: str, normalize: bool) -> str fails { Error } {
     let scanner = xml.Scanner.new()
     scanner.push(source)
     scanner.finish()
 
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(source.len() / 2 + 32)
     let inside = false
     let need_sep = false
 
@@ -185,25 +248,25 @@ priv fn extract_xml_text_runs(source: [u8], tag_name: str, normalize: bool) -> s
                     }
                     .Text => {
                         if inside {
-                            let decoded = xml.decode(token.content(buf))
-                            if !decoded.is_empty() {
+                            let content = token.content(buf)
+                            if !content.is_empty() {
                                 if need_sep && !out.is_empty() {
                                     out.push_byte(' ')
                                 }
                                 need_sep = false
-                                out.push_str(decoded)
+                                push_xml_decoded_fast(mut out, content)
                             }
                         }
                     }
                     .Cdata => {
                         if inside {
-                            let raw = bytes_to_str_lossy(token.content(buf))
-                            if !raw.is_empty() {
+                            let content = token.content(buf)
+                            if !content.is_empty() {
                                 if need_sep && !out.is_empty() {
                                     out.push_byte(' ')
                                 }
                                 need_sep = false
-                                out.push_str(raw)
+                                out.push_bytes(content)
                             }
                         }
                     }
@@ -212,140 +275,302 @@ priv fn extract_xml_text_runs(source: [u8], tag_name: str, normalize: bool) -> s
             }
         }
     }
-    let text = bytes_to_str_lossy(out.view_of())
-    if normalize { normalize_whitespace(text) } else { strip_nul(text) }
+    if normalize {
+        let norm = std.bytes.Bytes.with_capacity(out.len())
+        normalize_utf8_into(mut norm, out.view_of())
+        norm.into_str_lossy()
+    } else {
+        let clean = std.bytes.Bytes.with_capacity(out.len())
+        strip_nul_into(mut clean, out.view_of())
+        clean.into_str_lossy()
+    }
 }
 
-priv fn parse_shared_strings(source: [u8]) -> Vec<str> fails { Error } {
-    let scanner = xml.Scanner.new()
-    scanner.push(source)
-    scanner.finish()
-
-    let strings: Vec<str> = []
-    let cur = std.bytes.Bytes.new()
+/// Single-pass flat parser for `xl/sharedStrings.xml` (zero per-string heap allocations).
+priv fn parse_shared_strings_flat(src: [u8]) -> FlatStrings {
+    let data = std.bytes.Bytes.with_capacity(src.len() / 2 + 64)
+    let ends: Vec<u64> = Vec.with_capacity(src.len() / 24 + 16)
+    let len = src.len()
+    let i = 0u64
     let in_si = false
-    let in_t = false
 
-    loop {
-        let step = try { scanner.next()? } catch { _ => fail Error.Invalid("Excel sharedStrings.xml is malformed") }
-        match step {
-            .Eof => break
-            .NeedMore => break
-            .Token { token } => {
-                let buf = scanner.buffer()
-                match token.kind {
-                    .StartTag => {
-                        if token.named(buf, "si") {
-                            in_si = true
-                            cur.clear()
-                        } else if in_si && token.named(buf, "t") {
-                            in_t = true
-                        }
-                    }
-                    .EndTag => {
-                        if token.named(buf, "si") {
-                            strings.push(bytes_to_str_lossy(cur.view_of()))
-                            in_si = false
-                            in_t = false
-                        } else if token.named(buf, "t") {
-                            in_t = false
-                        }
-                    }
-                    .Text => {
-                        if in_si && in_t {
-                            cur.push_str(xml.decode(token.content(buf)))
-                        }
-                    }
-                    _ => ()
+    while i < len {
+        // Advance to '<'
+        while i < len && src[i] != '<' { i = i + 1 }
+        if i >= len { break }
+        let tag_start = i + 1
+        // Find '>'
+        i = tag_start
+        while i < len && src[i] != '>' { i = i + 1 }
+        if i >= len { break }
+        let tag_end = i
+        i = i + 1
+
+        if tag_start >= tag_end { continue }
+        let first = src[tag_start]
+        if first == '/' {
+            // Closing tag: check local name "si"
+            if is_tag_named(src, tag_start + 1, tag_end, 's', 'i') {
+                if in_si {
+                    ends.push(data.len())
+                    in_si = false
+                }
+            }
+        } else {
+            let self_close = src[tag_end - 1] == '/'
+            if is_tag_named(src, tag_start, tag_end, 's', 'i') {
+                if self_close {
+                    ends.push(data.len())
+                } else {
+                    in_si = true
+                }
+            } else if in_si && !self_close && is_single_char_tag(src, tag_start, tag_end, 't') {
+                let text_start = i
+                while i < len && src[i] != '<' { i = i + 1 }
+                if i > text_start {
+                    push_xml_decoded_fast(mut data, src[text_start..i])
                 }
             }
         }
     }
-    strings
+    FlatStrings { data: move data, ends: move ends }
 }
 
-priv fn parse_xlsx_sheet(source: [u8], shared: Vec<str>) -> Vec<Vec<str>> fails { Error } {
-    let scanner = xml.Scanner.new()
-    scanner.push(source)
-    scanner.finish()
+/// Split large XLSX worksheets at `</row>` boundaries and parse across all CPU cores.
+priv fn parse_xlsx_sheet_parallel(src: [u8], shared: FlatStrings) -> Table needs { std.tasks.Tasks } {
+    let len = src.len()
+    let workers = std.tasks.Tasks.width()
+    if len < 262_144 || workers <= 1 {
+        return parse_xlsx_sheet_fast(src, shared)
+    }
+    let nchunks = workers * 2
+    let step = len / nchunks
+    let cuts: Vec<u64> = Vec.with_capacity(nchunks + 1)
+    cuts.push(0u64)
+    let k = 1u64
+    while k < nchunks {
+        let pos = find_row_end_after(src, k * step)
+        if pos > cuts[cuts.len() - 1] && pos < len {
+            cuts.push(pos)
+        }
+        k = k + 1
+    }
+    cuts.push(len)
+    if cuts.len() <= 2 {
+        return parse_xlsx_sheet_fast(src, shared)
+    }
 
-    let rows: Vec<Vec<str>> = []
-    let cur_row: Vec<str> = []
-    let cur_val = std.bytes.Bytes.new()
+    let count = cuts.len() - 1
+    let ids = [idx for idx in 0u64..count]
+    let parts = std.tasks.par_map_dynamic(ids, 1) { idx =>
+        parse_xlsx_sheet_fast(src[cuts[idx]..cuts[idx + 1]], shared)
+    }
+
+    let total_bytes = 0u64
+    let total_cells = 0u64
+    let total_rows = 0u64
+    let max_cols = 0u64
+    for p in parts {
+        total_bytes = total_bytes + p.data.len()
+        total_cells = total_cells + p.cell_ends.len()
+        total_rows = total_rows + p.row_ends.len()
+        if p.max_cols > max_cols { max_cols = p.max_cols }
+    }
+    let merged_data = std.bytes.Bytes.with_capacity(total_bytes)
+    let merged_cells: Vec<u64> = Vec.with_capacity(total_cells)
+    let merged_rows: Vec<u64> = Vec.with_capacity(total_rows)
+    let byte_base = 0u64
+    let cell_base = 0u64
+    for p in parts {
+        merged_data.push_bytes(p.data.view_of())
+        let ci = 0u64
+        while ci < p.cell_ends.len() {
+            merged_cells.push(byte_base + p.cell_ends[ci])
+            ci = ci + 1
+        }
+        let ri = 0u64
+        while ri < p.row_ends.len() {
+            merged_rows.push(cell_base + p.row_ends[ri])
+            ri = ri + 1
+        }
+        byte_base = byte_base + p.data.len()
+        cell_base = cell_base + p.cell_ends.len()
+    }
+    Table {
+        data: move merged_data
+        cell_ends: move merged_cells
+        row_ends: move merged_rows
+        max_cols: max_cols
+    }
+}
+
+priv fn find_row_end_after(src: [u8], from: u64) -> u64 {
+    let len = src.len()
+    let i = from
+    while i + 6 <= len {
+        if src[i] == '<' && src[i + 1] == '/' && src[i + 2] == 'r' && src[i + 3] == 'o' && src[i + 4] == 'w' && src[i + 5] == '>' {
+            return i + 6
+        }
+        i = i + 1
+    }
+    len
+}
+
+/// High-speed single-pass byte scanner for `xl/worksheets/sheet*.xml` directly into a flat Table.
+priv fn parse_xlsx_sheet_fast(src: [u8], shared: FlatStrings) -> Table {
+    let len = src.len()
+    let out_data = std.bytes.Bytes.with_capacity(len / 3 + 64)
+    let cell_ends: Vec<u64> = Vec.with_capacity(len / 28 + 32)
+    let row_ends: Vec<u64> = Vec.with_capacity(len / 180 + 16)
+    let ss_raw = shared.data.view_of()
+    let ss_count = shared.ends.len()
+    let max_cols = 0u64
+
+    let i = 0u64
     let in_row = false
-    let in_cell = false
-    let cell_type = ""
-    let in_v = false
-    let in_t = false
+    let row_cells = 0u64
+    let cell_is_shared = false
+    let cell_wrote = false
 
-    loop {
-        let step = try { scanner.next()? } catch { _ => fail Error.Invalid("Excel worksheet XML is malformed") }
-        match step {
-            .Eof => break
-            .NeedMore => break
-            .Token { token } => {
-                let buf = scanner.buffer()
-                match token.kind {
-                    .StartTag => {
-                        if token.named(buf, "row") {
-                            in_row = true
-                            cur_row = []
-                        } else if in_row && token.named(buf, "c") {
-                            in_cell = true
-                            cur_val.clear()
-                            cell_type = match token.attr(buf, "t") {
-                                .Some(a) => a.value(buf)
-                                .None => ""
-                            }
-                        } else if in_cell && token.named(buf, "v") {
-                            in_v = true
-                        } else if in_cell && token.named(buf, "t") {
-                            in_t = true
+    while i < len {
+        while i < len && src[i] != '<' { i = i + 1 }
+        if i >= len { break }
+        let tag_start = i + 1
+        i = tag_start
+        while i < len && src[i] != '>' { i = i + 1 }
+        if i >= len { break }
+        let tag_end = i
+        i = i + 1
+
+        if tag_start >= tag_end { continue }
+        let first = src[tag_start]
+        if first == '/' {
+            let nstart = tag_start + 1
+            if in_row && is_single_char_tag(src, nstart, tag_end, 'c') {
+                if !cell_wrote {
+                    cell_ends.push(out_data.len())
+                    row_cells = row_cells + 1
+                }
+                cell_is_shared = false
+                cell_wrote = false
+            } else if in_row && is_row_tag(src, nstart, tag_end) {
+                if row_cells > 0 {
+                    if row_cells > max_cols { max_cols = row_cells }
+                    row_ends.push(cell_ends.len())
+                }
+                in_row = false
+                row_cells = 0
+            }
+        } else {
+            let self_close = src[tag_end - 1] == '/'
+            if !in_row && !self_close && is_row_tag(src, tag_start, tag_end) {
+                in_row = true
+                row_cells = 0
+            } else if in_row && is_single_char_tag(src, tag_start, tag_end, 'c') {
+                if self_close {
+                    cell_ends.push(out_data.len())
+                    row_cells = row_cells + 1
+                } else {
+                    cell_is_shared = has_shared_string_attr(src, tag_start, tag_end)
+                    cell_wrote = false
+                }
+            } else if in_row && !self_close && (is_single_char_tag(src, tag_start, tag_end, 'v') || is_single_char_tag(src, tag_start, tag_end, 't')) {
+                let text_start = i
+                while i < len && src[i] != '<' { i = i + 1 }
+                let val_slice = src[text_start..i]
+                if cell_is_shared {
+                    if parse_u64_slice(val_slice) is .Some(idx) {
+                        if idx < ss_count {
+                            let s_start = if idx == 0 { 0u64 } else { shared.ends[idx - 1] }
+                            let s_end = shared.ends[idx]
+                            out_data.push_bytes(ss_raw[s_start..s_end])
                         }
                     }
-                    .EmptyTag => {
-                        if in_row && token.named(buf, "c") {
-                            cur_row.push("")
-                        }
-                    }
-                    .EndTag => {
-                        if token.named(buf, "row") {
-                            if !cur_row.is_empty() {
-                                rows.push(move cur_row)
-                                cur_row = []
-                            }
-                            in_row = false
-                        } else if token.named(buf, "c") {
-                            let raw_str = bytes_to_str_lossy(cur_val.view_of())
-                            let resolved = if cell_type == "s" {
-                                match parse_u64_ascii(raw_str) {
-                                    .Some(idx) => if idx < shared.len() { shared[idx].clone() } else { "" }
-                                    .None => raw_str
-                                }
-                            } else {
-                                raw_str
-                            }
-                            cur_row.push(move resolved)
-                            in_cell = false
-                            in_v = false
-                            in_t = false
-                        } else if token.named(buf, "v") {
-                            in_v = false
-                        } else if token.named(buf, "t") {
-                            in_t = false
-                        }
-                    }
-                    .Text => {
-                        if in_cell && (in_v || in_t) {
-                            cur_val.push_str(xml.decode(token.content(buf)))
-                        }
-                    }
-                    _ => ()
+                } else if !val_slice.is_empty() {
+                    push_xml_decoded_fast(mut out_data, val_slice)
+                }
+                if !cell_wrote {
+                    cell_ends.push(out_data.len())
+                    row_cells = row_cells + 1
+                    cell_wrote = true
                 }
             }
         }
     }
-    rows
+
+    Table {
+        data: move out_data
+        cell_ends: move cell_ends
+        row_ends: move row_ends
+        max_cols: max_cols
+    }
+}
+
+priv fn is_tag_delim(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '/' || b == '>'
+}
+
+priv fn local_name_start(src: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    let colon = start
+    let found = false
+    while i < end {
+        let ch = src[i]
+        if is_tag_delim(ch) { break }
+        if ch == ':' {
+            colon = i + 1
+            found = true
+        }
+        i = i + 1
+    }
+    if found { colon } else { start }
+}
+
+priv fn is_single_char_tag(src: [u8], start: u64, end: u64, c: u8) -> bool {
+    let ls = local_name_start(src, start, end)
+    if ls >= end || src[ls] != c { return false }
+    ls + 1 == end || is_tag_delim(src[ls + 1])
+}
+
+priv fn is_tag_named(src: [u8], start: u64, end: u64, c0: u8, c1: u8) -> bool {
+    let ls = local_name_start(src, start, end)
+    if ls + 2 > end { return false }
+    if src[ls] != c0 || src[ls + 1] != c1 { return false }
+    ls + 2 == end || is_tag_delim(src[ls + 2])
+}
+
+priv fn is_row_tag(src: [u8], start: u64, end: u64) -> bool {
+    let ls = local_name_start(src, start, end)
+    if ls + 3 > end { return false }
+    if src[ls] != 'r' || src[ls + 1] != 'o' || src[ls + 2] != 'w' { return false }
+    ls + 3 == end || is_tag_delim(src[ls + 3])
+}
+
+priv fn has_shared_string_attr(src: [u8], start: u64, end: u64) -> bool {
+    let i = start
+    while i + 5 <= end {
+        if (src[i] == ' ' || src[i] == '\t') && src[i + 1] == 't' && src[i + 2] == '=' {
+            let q = src[i + 3]
+            if (q == '"' || q == '\'') && i + 5 < end && src[i + 4] == 's' && src[i + 5] == q {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    false
+}
+
+priv fn parse_u64_slice(b: [u8]) -> Option<u64> {
+    if b.is_empty() { return .None }
+    let val = 0u64
+    let i = 0u64
+    while i < b.len() {
+        let ch = b[i]
+        if ch < '0' || ch > '9' { return .None }
+        val = val * 10 + (ch - '0').to_u64()
+        i = i + 1
+    }
+    .Some(val)
 }
 
 priv fn parse_slide_number(path: str) -> Option<u64> {
@@ -357,21 +582,8 @@ priv fn parse_slide_number(path: str) -> Option<u64> {
     if path.len() <= prefix_len + suffix_len {
         return .None
     }
-    let digits = path[prefix_len..path.len() - suffix_len].clone()
-    parse_u64_ascii(digits)
-}
-
-priv fn parse_u64_ascii(s: str) -> Option<u64> {
-    if s.is_empty() { return .None }
-    let val = 0u64
-    let i = 0u64
-    while i < s.len() {
-        let ch = s.byte(i)
-        if ch < '0' || ch > '9' { return .None }
-        val = val * 10 + (ch - '0').to_u64()
-        i = i + 1
-    }
-    .Some(val)
+    let b: [u8] = path
+    parse_u64_slice(b[prefix_len..b.len() - suffix_len])
 }
 
 priv fn sort_slides(mut slides: Vec<SlideEntry>) {
@@ -379,31 +591,11 @@ priv fn sort_slides(mut slides: Vec<SlideEntry>) {
     while i < slides.len() {
         let j = i
         while j > 0 && slides[j - 1].num > slides[j].num {
-            let tmp_num = slides[j - 1].num
-            let tmp_idx = slides[j - 1].index
-            slides[j - 1].num = slides[j].num
-            slides[j - 1].index = slides[j].index
-            slides[j].num = tmp_num
-            slides[j].index = tmp_idx
+            let tmp = slides[j - 1]
+            slides[j - 1] = slides[j]
+            slides[j] = tmp
             j = j - 1
         }
         i = i + 1
     }
-}
-
-pub fn rows_to_plain_text(rows: Vec<Vec<str>>, normalize: bool) -> str {
-    let out = std.bytes.Bytes.new()
-    let r = 0u64
-    while r < rows.len() {
-        if r > 0 { out.push_byte('\n') }
-        let c = 0u64
-        while c < rows[r].len() {
-            if c > 0 { out.push_byte('\t') }
-            out.push_str(rows[r][c])
-            c = c + 1
-        }
-        r = r + 1
-    }
-    let s = bytes_to_str_lossy(out.view_of())
-    if normalize { normalize_whitespace(s) } else { s }
 }
