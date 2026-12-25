@@ -23,6 +23,12 @@ memory. No Python, no Poppler, no Node, no WebAssembly—one ~610 KB native bina
 
 ## Install
 
+**Homebrew (macOS arm64, Linux x86_64/arm64):**
+
+```sh
+brew install husseymarcos/tap/fang
+```
+
 **From source** (requires [Blood](https://blood-lang.org) 0.0.19):
 
 ```sh
