@@ -130,6 +130,7 @@ jobs:
         run: |
           TAG="${{ inputs.tag || github.ref_name }}"
           VER="${TAG#v}"
+          TEST_BLOCK=$(printf '    (testpath/"in.csv").write("Name,Value\\nAlpha,1\\n")\n    assert_match "Alpha", shell_output("#{bin}/fang #{testpath}/in.csv")')
           ./scripts/update-formula.sh \
             --name fang \
             --version "$VER" \
@@ -137,8 +138,7 @@ jobs:
             --desc "Bite clean text, Markdown, JSON and CSV out of PDF, Word, PowerPoint and Excel files, fast" \
             --repo "${{ github.repository }}" \
             --checksums ../SHA256SUMS.txt \
-            --test-block '    (testpath/"in.csv").write("Name,Value\nAlpha,1\n")
-    assert_match "Alpha", shell_output("#{bin}/fang #{testpath}/in.csv")'
+            --test-block "$TEST_BLOCK"
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
