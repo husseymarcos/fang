@@ -90,9 +90,11 @@ scanners, and multi-core `PoolTasks` parsing and rendering in a single ~888 KB n
 - PDF extraction reads the text layer (no OCR for scanned images) and currently covers single-byte
   standard text fonts. Selecting a Type0/Type3, embedded, or `/ToUnicode`-mapped font fails
   extraction with an error; `ToUnicode` CMap and CIDFont decoding is not implemented yet.
-- XLSX reads only the first worksheet (`sheet1.xml`, falling back to the first `sheet*.xml` entry),
-  shared strings, inline strings and numeric values. Formulas are not evaluated; cached `<v>`
-  results are returned when present.
+- XLSX reads every worksheet in workbook order (falling back to sorted `sheet*.xml` entries when
+  workbook relationships are missing), shared strings, inline strings and numeric values. Formulas
+  are not evaluated; cached `<v>` results are returned when present. With multiple sheets, Markdown
+  puts each under a `## Sheet name` heading, JSON adds a `sheet` field per entry, and CSV prepends a
+  `sheet` column.
 - Blood is in early pre-alpha, so expect this to need updates as the language changes.
 
 ## License

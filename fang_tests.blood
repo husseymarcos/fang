@@ -311,21 +311,65 @@ test "PDF with a selected ToUnicode font is rejected, unused ones are ignored" {
     }
 }
 
-test "XLSX uses cached formula values and reads only the first worksheet" {
+test "XLSX uses cached formula values" {
+    provide { std.tasks.PoolTasks } {
+        let rows = "<row><c r=\"A1\"><v>Label</v></c><c r=\"B1\"><f>1+1</f><v>2</v></c><c r=\"C1\"><f>NOW()</f></c></row>"
+        let doc = extract(xlsx_bytes("<sst/>", rows)?, Options {})?
+        assert doc.table.row_count() == 1
+        assert doc.table.cell_str(0, 1) == "2"
+        assert doc.table.cell_str(0, 2) == ""
+        assert render_csv(doc) == "Label,2,\n"
+    }
+}
+
+test "XLSX reads all worksheets in workbook order" {
     provide { std.tasks.PoolTasks } {
         let arch = zip.Archive.new()
-        let workbook = "<workbook><sheets><sheet name=\"Second\" sheetId=\"2\"/><sheet name=\"First\" sheetId=\"1\"/></sheets></workbook>"
-        let sheet1 = "<worksheet><sheetData><row><c r=\"A1\"><v>Label</v></c><c r=\"B1\"><f>1+1</f><v>2</v></c><c r=\"C1\"><f>NOW()</f></c></row></sheetData></worksheet>"
-        let sheet2 = "<worksheet><sheetData><row><c r=\"A1\"><v>Other</v></c></row></sheetData></worksheet>"
+        let workbook = "<workbook><sheets><sheet name=\"Summary\" sheetId=\"1\" r:id=\"rId1\"/><sheet name=\"Data\" sheetId=\"2\" r:id=\"rId2\"/></sheets></workbook>"
+        let rels = "<Relationships><Relationship Id=\"rId1\" Type=\"worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"worksheet\" Target=\"/xl/worksheets/sheet2.xml\"/></Relationships>"
+        let sheet1 = "<worksheet><sheetData><row><c r=\"A1\"><v>Total</v></c><c r=\"B1\"><v>42</v></c></row><row><c r=\"A1\"><v>Count</v></c></row></sheetData></worksheet>"
+        let sheet2 = "<worksheet><sheetData><row><c r=\"A1\"><v>Name</v></c></row><row><c r=\"A1\"><v>Lamp</v></c></row></sheetData></worksheet>"
         arch.put("xl/workbook.xml", std.bytes.of_str(workbook), .Deflated)?
-        arch.put("xl/worksheets/sheet2.xml", std.bytes.of_str(sheet2), .Deflated)?
+        arch.put("xl/_rels/workbook.xml.rels", std.bytes.of_str(rels), .Deflated)?
         arch.put("xl/worksheets/sheet1.xml", std.bytes.of_str(sheet1), .Deflated)?
+        arch.put("xl/worksheets/sheet2.xml", std.bytes.of_str(sheet2), .Deflated)?
         let bytes = arch.to_bytes()
 
         let doc = extract(bytes, Options {})?
         assert doc.format == Format.Xlsx
-        assert doc.table.row_count() == 1
-        assert render_csv(doc) == "Label,2,\n"
+        assert doc.sheets.len() == 2
+        assert doc.sheets[0].name == "Summary"
+        assert doc.sheets[1].name == "Data"
+        assert doc.table.cell_str(0, 0) == "Total"
+
+        let md = render_markdown(doc.clone())
+        assert md == "## Summary\n\n| Total | 42 |\n| --- | --- |\n| Count |\n\n## Data\n\n| Name |\n| --- |\n| Lamp |\n"
+        assert render_markdown_parallel(doc.clone()) == md
+
+        let csv_out = render_csv(doc.clone())
+        assert csv_out == "sheet,Total,42\nSummary,Count\nData,Name\nData,Lamp\n"
+        assert render_csv_parallel(doc.clone()) == csv_out
+
+        let json = render_json(doc)
+        assert json.contains("{\"page\":null,\"sheet\":\"Summary\",\"text\":\"Total\\t42\\nCount\"}")
+        assert json.contains("{\"page\":null,\"sheet\":\"Data\",\"text\":\"Name\\nLamp\"}")
+    }
+}
+
+test "XLSX falls back to sorted sheet files without workbook rels" {
+    provide { std.tasks.PoolTasks } {
+        let arch = zip.Archive.new()
+        let sheet = "<worksheet><sheetData><row><c r=\"A1\"><v>v</v></c></row></sheetData></worksheet>"
+        arch.put("xl/worksheets/sheet10.xml", std.bytes.of_str(sheet), .Deflated)?
+        arch.put("xl/worksheets/sheet2.xml", std.bytes.of_str(sheet), .Deflated)?
+        arch.put("xl/worksheets/sheet1.xml", std.bytes.of_str(sheet), .Deflated)?
+        let bytes = arch.to_bytes()
+
+        let doc = extract(bytes, Options {})?
+        assert doc.sheets.len() == 3
+        assert doc.sheets[0].name == "Sheet1"
+        assert doc.sheets[1].name == "Sheet2"
+        assert doc.sheets[2].name == "Sheet10"
     }
 }
 

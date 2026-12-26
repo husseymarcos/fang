@@ -45,5 +45,6 @@ pub fn extract_pdf(data: [u8], opts: Options) -> Document fails { Error } {
         format: .Pdf
         segments: move segments
         table: Table.empty()
+        sheets: []
     }
 }

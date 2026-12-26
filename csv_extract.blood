@@ -28,6 +28,7 @@ pub fn extract_csv_doc(data: [u8], opts: Options) -> Document needs { std.tasks.
         format: .Csv
         segments: []
         table: move table
+        sheets: []
     }
 }
 
