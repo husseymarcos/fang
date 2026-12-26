@@ -51,6 +51,7 @@ pub fn extract_docx(data: [u8], opts: Options) -> Document fails { Error } {
         format: .Docx
         segments: [Segment { page: .None, text: move text }]
         table: Table.empty()
+        sheets: []
     }
 }
 
@@ -115,6 +116,7 @@ pub fn extract_pptx(data: [u8], opts: Options) -> Document needs { std.tasks.Tas
             format: .Pptx
             segments: move segments
             table: Table.empty()
+            sheets: []
         }
     }
 
@@ -143,7 +145,18 @@ pub fn extract_pptx(data: [u8], opts: Options) -> Document needs { std.tasks.Tas
         format: .Pptx
         segments: move segments
         table: Table.empty()
+        sheets: []
     }
+}
+
+priv struct XlsxSheetRef {
+    name: str
+    path: str
+}
+
+priv struct XlsxRel {
+    id: str
+    target: str
 }
 
 pub fn extract_xlsx(data: [u8], opts: Options) -> Document needs { std.tasks.Tasks } fails { Error } {
@@ -164,34 +177,235 @@ pub fn extract_xlsx(data: [u8], opts: Options) -> Document needs { std.tasks.Tas
         shared = parse_shared_strings_flat(ss_bytes)
     }
 
-    let sheet_idx: Option<u64> = arch.find("xl/worksheets/sheet1.xml")
-    if sheet_idx is .None {
+    let refs: Vec<XlsxSheetRef> = []
+    if arch.find("xl/workbook.xml") is .Some(wb_idx) {
+        let rels: Vec<XlsxRel> = []
+        if arch.find("xl/_rels/workbook.xml.rels") is .Some(rel_idx) {
+            let rel_bytes = try {
+                arch.bytes_at(rel_idx, zopts)?
+            } catch {
+                _ => Vec.new<u8>()
+            }
+            if !rel_bytes.is_empty() {
+                rels = parse_xlsx_rels(rel_bytes.view_of())
+            }
+        }
+        let wb_bytes = try {
+            arch.bytes_at(wb_idx, zopts)?
+        } catch {
+            _ => Vec.new<u8>()
+        }
+        if !wb_bytes.is_empty() {
+            let parsed = parse_xlsx_workbook_sheets(wb_bytes.view_of(), rels)
+            for r in parsed {
+                if arch.find(r.path) is .Some(_) {
+                    refs.push(r.clone())
+                }
+            }
+        }
+    }
+
+    if refs.is_empty() {
         let entries = arch.entries()
+        let found: Vec<SlideEntry> = []
         let i = 0u64
         while i < entries.len() {
-            if entries[i].path.starts_with("xl/worksheets/sheet") && entries[i].path.ends_with(".xml") {
-                sheet_idx = .Some(i)
-                break
+            if parse_sheet_number(entries[i].path) is .Some(n) {
+                found.push(SlideEntry { num: n, index: i })
             }
             i = i + 1
         }
+        sort_slides(mut found)
+        for s in found {
+            refs.push(XlsxSheetRef {
+                name: "Sheet${s.num}"
+                path: entries[s.index].path.clone()
+            })
+        }
     }
-    let .Some(idx) = sheet_idx else {
+    if refs.is_empty() {
         fail Error.Invalid("Excel workbook has no readable worksheet")
     }
 
-    let sheet_bytes = try {
-        arch.bytes_at(idx, zopts)?
-    } catch {
-        _ => fail Error.Invalid("Excel worksheet could not be read or exceeds size limit")
+    let used: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let sheets: Vec<Sheet> = Vec.with_capacity(refs.len())
+    let first_table = Table.empty()
+    for sr in refs {
+        let .Some(idx) = arch.find(sr.path) else { continue }
+        let sheet_bytes = try {
+            arch.bytes_at(idx, zopts)?
+        } catch {
+            _ => fail Error.Invalid("Excel worksheet could not be read or exceeds size limit")
+        }
+        let table = parse_xlsx_sheet_parallel(sheet_bytes, shared, used, opts.max_bytes)?
+        if sheets.is_empty() {
+            first_table = table.clone()
+        }
+        sheets.push(Sheet { name: move sr.name, table: move table })
     }
-
-    let table = parse_xlsx_sheet_parallel(sheet_bytes, shared, opts.max_bytes)?
+    if sheets.is_empty() {
+        fail Error.Invalid("Excel workbook has no readable worksheet")
+    }
     Document {
         format: .Xlsx
         segments: []
-        table: move table
+        table: move first_table
+        sheets: move sheets
     }
+}
+
+priv fn resolve_xlsx_target(target: str) -> str {
+    let tb: [u8] = target
+    let rest = if tb.len() > 0 && tb[0] == '/' {
+        target[1..tb.len()].clone()
+    } else {
+        target.clone()
+    }
+    let trimmed = rest
+    while trimmed.starts_with("../") {
+        trimmed = trimmed[3..trimmed.len()].clone()
+    }
+    if trimmed.starts_with("xl/") {
+        trimmed
+    } else {
+        "xl/${trimmed}"
+    }
+}
+
+priv fn tag_name_eq(src: [u8], start: u64, end: u64, name: str) -> bool {
+    let ls = local_name_start(src, start, end)
+    let nb: [u8] = name
+    if ls + nb.len() > end { return false }
+    let i = 0u64
+    while i < nb.len() {
+        if src[ls + i] != nb[i] { return false }
+        i = i + 1
+    }
+    ls + nb.len() == end || is_tag_delim(src[ls + nb.len()])
+}
+
+priv fn attr_key_matches(attr: [u8], key: str) -> bool {
+    let kb: [u8] = key
+    if attr.len() == kb.len() {
+        let i = 0u64
+        while i < attr.len() {
+            if attr[i] != kb[i] { return false }
+            i = i + 1
+        }
+        return true
+    }
+    if key == "id" && attr.len() > 3 {
+        let n = attr.len()
+        if attr[n - 3] == ':' && attr[n - 2] == 'i' && attr[n - 1] == 'd' { return true }
+    }
+    false
+}
+
+priv fn tag_attr_span(src: [u8], start: u64, end: u64, key: str) -> Option<(u64, u64)> {
+    let i = start
+    while i < end && !is_tag_delim(src[i]) { i = i + 1 }
+    while i < end {
+        while i < end && (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' || src[i] == '\r' || src[i] == '/') {
+            i = i + 1
+        }
+        if i >= end { break }
+        let name_start = i
+        while i < end && src[i] != '=' && src[i] != ' ' && src[i] != '\t' && src[i] != '\n' && src[i] != '\r' {
+            i = i + 1
+        }
+        let name_end = i
+        while i < end && (src[i] == ' ' || src[i] == '\t') { i = i + 1 }
+        if i >= end || src[i] != '=' { continue }
+        i = i + 1
+        while i < end && (src[i] == ' ' || src[i] == '\t') { i = i + 1 }
+        if i >= end { break }
+        let quote = src[i]
+        if quote != '"' && quote != '\'' {
+            let v_start = i
+            while i < end && src[i] != ' ' && src[i] != '\t' && src[i] != '\n' && src[i] != '\r' && src[i] != '/' {
+                i = i + 1
+            }
+            if attr_key_matches(src[name_start..name_end], key) {
+                return .Some((v_start, i))
+            }
+            continue
+        }
+        i = i + 1
+        let v_start = i
+        while i < end && src[i] != quote { i = i + 1 }
+        let v_end = i
+        if i < end { i = i + 1 }
+        if attr_key_matches(src[name_start..name_end], key) {
+            return .Some((v_start, v_end))
+        }
+    }
+    .None
+}
+
+priv fn tag_attr_str(src: [u8], start: u64, end: u64, key: str) -> Option<str> {
+    let .Some((a, b)) = tag_attr_span(src, start, end, key) else { return .None }
+    let out = std.bytes.Bytes.new()
+    push_xml_decoded_fast(mut out, src[a..b])
+    .Some(out.into_str_lossy())
+}
+
+priv fn parse_xlsx_rels(src: [u8]) -> Vec<XlsxRel> {
+    let rels: Vec<XlsxRel> = []
+    let len = src.len()
+    let i = 0u64
+    while i < len {
+        while i < len && src[i] != '<' { i = i + 1 }
+        if i >= len { break }
+        let tag_start = i + 1
+        i = tag_start
+        while i < len && src[i] != '>' { i = i + 1 }
+        if i >= len { break }
+        let tag_end = i
+        i = i + 1
+        if tag_start >= tag_end || src[tag_start] == '/' { continue }
+        if !tag_name_eq(src, tag_start, tag_end, "Relationship") { continue }
+        let .Some(id) = tag_attr_str(src, tag_start, tag_end, "Id") else { continue }
+        let .Some(target) = tag_attr_str(src, tag_start, tag_end, "Target") else { continue }
+        rels.push(XlsxRel { id, target: resolve_xlsx_target(target) })
+    }
+    rels
+}
+
+priv fn parse_xlsx_workbook_sheets(src: [u8], rels: Vec<XlsxRel>) -> Vec<XlsxSheetRef> {
+    let refs: Vec<XlsxSheetRef> = []
+    let len = src.len()
+    let i = 0u64
+    while i < len {
+        while i < len && src[i] != '<' { i = i + 1 }
+        if i >= len { break }
+        let tag_start = i + 1
+        i = tag_start
+        while i < len && src[i] != '>' { i = i + 1 }
+        if i >= len { break }
+        let tag_end = i
+        i = i + 1
+        if tag_start >= tag_end || src[tag_start] == '/' { continue }
+        if !tag_name_eq(src, tag_start, tag_end, "sheet") { continue }
+        let name = match tag_attr_str(src, tag_start, tag_end, "name") {
+            .Some(n) => n
+            .None => "Sheet${refs.len() + 1}"
+        }
+        let path = match tag_attr_str(src, tag_start, tag_end, "id") {
+            .Some(rid) => {
+                let found = ""
+                for rel in rels {
+                    if rel.id == rid {
+                        found = rel.target.clone()
+                        break
+                    }
+                }
+                found
+            }
+            .None => ""
+        }
+        refs.push(XlsxSheetRef { name, path })
+    }
+    refs
 }
 
 priv fn zip_options(max_bytes: u64) -> zip.Options {
@@ -342,8 +556,7 @@ priv fn parse_shared_strings_flat(src: [u8]) -> FlatStrings {
 }
 
 /// Split large XLSX worksheets at `</row>` boundaries and parse across all CPU cores.
-priv fn parse_xlsx_sheet_parallel(src: [u8], shared: FlatStrings, max_bytes: u64) -> Table needs { std.tasks.Tasks } fails { Error } {
-    let used: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+priv fn parse_xlsx_sheet_parallel(src: [u8], shared: FlatStrings, used: std.sync.Atomic<u64>, max_bytes: u64) -> Table needs { std.tasks.Tasks } fails { Error } {
     let len = src.len()
     let workers = std.tasks.Tasks.width()
     if len < 262_144 || workers <= 1 {
@@ -652,6 +865,19 @@ priv fn parse_u64_slice(b: [u8]) -> Option<u64> {
         i = i + 1
     }
     .Some(val)
+}
+
+priv fn parse_sheet_number(path: str) -> Option<u64> {
+    if !path.starts_with("xl/worksheets/sheet") || !path.ends_with(".xml") {
+        return .None
+    }
+    let prefix_len = 19u64
+    let suffix_len = 4u64
+    if path.len() <= prefix_len + suffix_len {
+        return .None
+    }
+    let b: [u8] = path
+    parse_u64_slice(b[prefix_len..b.len() - suffix_len])
 }
 
 priv fn parse_slide_number(path: str) -> Option<u64> {

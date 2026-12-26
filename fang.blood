@@ -82,10 +82,17 @@ pub fn Table.cell_str(t: Table, r: u64, c: u64) -> str {
     bytes_to_str_lossy(t.cell(r, c))
 }
 
+/// One worksheet of an XLSX workbook, in workbook order.
+pub struct Sheet {
+    pub name: str
+    pub table: Table
+}
+
 pub struct Document {
     pub format: Format
     pub segments: Vec<Segment>
     pub table: Table
+    pub sheets: Vec<Sheet>
 }
 
 @derive(Eq, Show)
@@ -136,6 +143,9 @@ pub fn detect_format(data: [u8], filename: str) -> Format {
 }
 
 pub fn render_markdown(doc: Document) -> str {
+    if doc.sheets.len() > 1 {
+        return render_markdown_sheets(doc.sheets)
+    }
     if !doc.table.is_empty() {
         return format_markdown_table(doc.table)
     }
@@ -170,6 +180,9 @@ pub fn render_markdown(doc: Document) -> str {
 }
 
 pub fn render_json(doc: Document) -> str {
+    if doc.sheets.len() > 1 {
+        return render_json_sheets(doc.sheets)
+    }
     if doc.segments.is_empty() && !doc.table.is_empty() {
         let plain = table_to_plain_text(doc.table)
         let out = std.bytes.Bytes.with_capacity(plain.len() + 32)
@@ -203,6 +216,9 @@ pub fn render_json(doc: Document) -> str {
 }
 
 pub fn render_csv(doc: Document) -> str {
+    if doc.sheets.len() > 1 {
+        return render_csv_sheets(doc.sheets)
+    }
     if !doc.table.is_empty() {
         let t = doc.table
         let est = t.data.len() + t.cell_ends.len() + t.row_ends.len() + 64
@@ -240,6 +256,9 @@ pub fn render_csv(doc: Document) -> str {
 }
 
 pub fn render_markdown_parallel(doc: Document) -> str needs { std.tasks.Tasks } {
+    if doc.sheets.len() > 1 {
+        return render_markdown_sheets_parallel(doc.sheets)
+    }
     if !doc.table.is_empty() && doc.table.row_count() >= 4_096 {
         return format_markdown_table_parallel(doc.table)
     }
@@ -247,10 +266,107 @@ pub fn render_markdown_parallel(doc: Document) -> str needs { std.tasks.Tasks } 
 }
 
 pub fn render_csv_parallel(doc: Document) -> str needs { std.tasks.Tasks } {
+    if doc.sheets.len() > 1 {
+        return render_csv_sheets(doc.sheets)
+    }
     if !doc.table.is_empty() && doc.table.row_count() >= 4_096 {
         return format_csv_table_parallel(doc.table)
     }
     render_csv(doc)
+}
+
+priv fn render_markdown_sheets(sheets: Vec<Sheet>) -> str {
+    let out = std.bytes.Bytes.new()
+    let first = true
+    for s in sheets {
+        if s.table.is_empty() { continue }
+        if !first { out.push_byte('\n') }
+        first = false
+        if !s.name.is_empty() {
+            out.push_str("## ")
+            out.push_str(s.name)
+            out.push_str("\n\n")
+        }
+        out.push_str(format_markdown_table(s.table))
+    }
+    out.into_str_lossy()
+}
+
+priv fn render_markdown_sheets_parallel(sheets: Vec<Sheet>) -> str needs { std.tasks.Tasks } {
+    let out = std.bytes.Bytes.new()
+    let first = true
+    for s in sheets {
+        if s.table.is_empty() { continue }
+        if !first { out.push_byte('\n') }
+        first = false
+        if !s.name.is_empty() {
+            out.push_str("## ")
+            out.push_str(s.name)
+            out.push_str("\n\n")
+        }
+        if s.table.row_count() >= 4_096 {
+            out.push_str(format_markdown_table_parallel(s.table))
+        } else {
+            out.push_str(format_markdown_table(s.table))
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn render_json_sheets(sheets: Vec<Sheet>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let first = true
+    for s in sheets {
+        if s.table.is_empty() { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("{\"page\":null,\"sheet\":")
+        let nb: [u8] = s.name
+        push_json_bytes(mut out, nb)
+        out.push_str(",\"text\":")
+        let plain = table_to_plain_text(s.table)
+        push_json_bytes(mut out, plain.view_of())
+        out.push_byte('}')
+    }
+    out.push_str("]\n")
+    out.into_str_lossy()
+}
+
+/// Multi-sheet CSV: one table with a leading `sheet` column, so each row says where it came from.
+priv fn render_csv_sheets(sheets: Vec<Sheet>) -> str {
+    let out = std.bytes.Bytes.new()
+    let wrote_header = false
+    for s in sheets {
+        if s.table.is_empty() { continue }
+        let t = s.table
+        let raw = t.data.view_of()
+        let nrows = t.row_ends.len()
+        let r = 0u64
+        let cell_idx = 0u64
+        while r < nrows {
+            if !wrote_header {
+                out.push_str("sheet")
+            } else {
+                let name_bytes: [u8] = s.name
+                push_csv_bytes(mut out, name_bytes)
+            }
+            let row_end = t.row_ends[r]
+            while cell_idx < row_end {
+                out.push_byte(',')
+                let b_start = if cell_idx == 0 { 0u64 } else { t.cell_ends[cell_idx - 1] }
+                let b_end = t.cell_ends[cell_idx]
+                push_csv_bytes(mut out, raw[b_start..b_end])
+                cell_idx = cell_idx + 1
+            }
+            out.push_byte('\n')
+            if !wrote_header {
+                wrote_header = true
+            }
+            r = r + 1
+        }
+    }
+    out.into_str_lossy()
 }
 
 priv fn format_markdown_table_parallel(t: Table) -> str needs { std.tasks.Tasks } {
@@ -356,6 +472,7 @@ priv fn extract_text_doc(data: [u8], opts: Options) -> Document {
         format: .Text
         segments: [Segment { page: .None, text: out.into_str_lossy() }]
         table: Table.empty()
+        sheets: []
     }
 }
 
