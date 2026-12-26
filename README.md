@@ -29,7 +29,7 @@ memory. No Python, no Poppler, no Node, no WebAssembly—one ~610 KB native bina
 brew install husseymarcos/tap/fang
 ```
 
-**From source** (requires [Blood](https://blood-lang.org) 0.0.19):
+**From source** (requires [Blood](https://blood-lang.org) 0.0.22):
 
 ```sh
 git clone https://github.com/husseymarcos/fang && cd fang
