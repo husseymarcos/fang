@@ -88,9 +88,11 @@ scanners, and multi-core `PoolTasks` parsing and rendering in a single ~888 KB n
 ## Limits
 
 - PDF extraction reads the text layer (no OCR for scanned images) and currently covers single-byte
-  and standard text streams; complex `ToUnicode` CMap / CIDFont PDFs are not fully decoded yet.
-- XLSX reads the first worksheet (`sheet1.xml`), shared strings, inline strings and numeric values;
-  formulas are not evaluated.
+  standard text fonts. Selecting a Type0/Type3, embedded, or `/ToUnicode`-mapped font fails
+  extraction with an error; `ToUnicode` CMap and CIDFont decoding is not implemented yet.
+- XLSX reads only the first worksheet (`sheet1.xml`, falling back to the first `sheet*.xml` entry),
+  shared strings, inline strings and numeric values. Formulas are not evaluated; cached `<v>`
+  results are returned when present.
 - Blood is in early pre-alpha, so expect this to need updates as the language changes.
 
 ## License

@@ -206,6 +206,129 @@ test "XLSX joins rich inline runs into one cell" {
     }
 }
 
+priv fn build_pdf(objs: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+    let offs: Vec<u64> = []
+    offs.push(0)
+    let i = 0u64
+    while i < objs.len() {
+        offs.push(out.len())
+        out.push_u64(i + 1)
+        out.push_str(" 0 obj\n")
+        out.push_str(objs[i])
+        out.push_str("\nendobj\n")
+        i = i + 1
+    }
+    let xref_off = out.len()
+    let sz = offs.len()
+    out.push_str("xref\n0 ")
+    out.push_u64(sz)
+    out.push_str("\n0000000000 65535 f \n")
+    let k = 1u64
+    while k < sz {
+        let s = "${offs[k]}"
+        let pad = 10 - s.len()
+        let p = 0u64
+        while p < pad {
+            out.push_byte('0')
+            p = p + 1
+        }
+        out.push_str(s)
+        out.push_str(" 00000 n \n")
+        k = k + 1
+    }
+    out.push_str("trailer\n<< /Size ")
+    out.push_u64(sz)
+    out.push_str(" /Root 1 0 R >>\nstartxref\n")
+    out.push_u64(xref_off)
+    out.push_str("\n%%EOF\n")
+    out.into_vec()
+}
+
+test "extracts plain PDF text segments and enforces max_pages" {
+    provide { std.tasks.PoolTasks } {
+        let content = "BT /F1 12 Tf (Hello) Tj 0 -14 Td (World) Tj ET"
+        let pdf = build_pdf([
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Count 1 /MediaBox [0 0 612 792] /Kids [3 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            "<< /Length ${content.len()} >>\nstream\n$content\nendstream",
+        ])
+        let doc = extract(pdf, Options { filename: "lecture.pdf" })?
+        assert doc.format == Format.Pdf
+        assert doc.segments.len() == 1
+        assert doc.segments[0].page == .Some(1u64)
+        assert doc.segments[0].text == "Hello World"
+        assert render_json(doc).contains("{\"page\":1,\"text\":\"Hello World\"}")
+
+        let rejected = try {
+            let _ = extract(pdf, Options { max_pages: 0 })?
+            false
+        } catch {
+            Error.TooLarge(_) => true
+            _ => false
+        }
+        assert rejected
+    }
+}
+
+test "PDF with a selected ToUnicode font is rejected, unused ones are ignored" {
+    provide { std.tasks.PoolTasks } {
+        let cmap = "1 begincodespacerange <0000> <FFFF> endcodespacerange 3 beginbfchar <0001> <0050> <0002> <0065> <0003> <00E9> endbfchar"
+        let content = "BT /Demo 12 Tf (abc) Tj ET"
+        let pdf = build_pdf([
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Count 1 /MediaBox [0 0 100 100] /Kids [3 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /Resources << /Font << /Demo 4 0 R >> >> /Contents 6 0 R >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Demo /ToUnicode 5 0 R >>",
+            "<< /Length ${cmap.len()} >>\nstream\n$cmap\nendstream",
+            "<< /Length ${content.len()} >>\nstream\n$content\nendstream",
+        ])
+        let rejected = try {
+            let _ = extract(pdf, Options {})?
+            false
+        } catch {
+            Error.Invalid(msg) => msg.contains("/ToUnicode")
+            _ => false
+        }
+        assert rejected
+
+        // An unused ToUnicode entry in the font resources does not block a plain font.
+        let plain = "BT /F1 12 Tf (ok) Tj ET"
+        let ok_pdf = build_pdf([
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Count 1 /MediaBox [0 0 100 100] /Kids [3 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /Resources << /Font << /Demo 4 0 R /F1 5 0 R >> >> /Contents 6 0 R >>",
+            "<< /Type /Font /Subtype /Type0 /Encoding /Identity-H >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            "<< /Length ${plain.len()} >>\nstream\n$plain\nendstream",
+        ])
+        let doc = extract(ok_pdf, Options {})?
+        assert doc.segments.len() == 1
+        assert doc.segments[0].text == "ok"
+    }
+}
+
+test "XLSX uses cached formula values and reads only the first worksheet" {
+    provide { std.tasks.PoolTasks } {
+        let arch = zip.Archive.new()
+        let workbook = "<workbook><sheets><sheet name=\"Second\" sheetId=\"2\"/><sheet name=\"First\" sheetId=\"1\"/></sheets></workbook>"
+        let sheet1 = "<worksheet><sheetData><row><c r=\"A1\"><v>Label</v></c><c r=\"B1\"><f>1+1</f><v>2</v></c><c r=\"C1\"><f>NOW()</f></c></row></sheetData></worksheet>"
+        let sheet2 = "<worksheet><sheetData><row><c r=\"A1\"><v>Other</v></c></row></sheetData></worksheet>"
+        arch.put("xl/workbook.xml", std.bytes.of_str(workbook), .Deflated)?
+        arch.put("xl/worksheets/sheet2.xml", std.bytes.of_str(sheet2), .Deflated)?
+        arch.put("xl/worksheets/sheet1.xml", std.bytes.of_str(sheet1), .Deflated)?
+        let bytes = arch.to_bytes()
+
+        let doc = extract(bytes, Options {})?
+        assert doc.format == Format.Xlsx
+        assert doc.table.row_count() == 1
+        assert render_csv(doc) == "Label,2,\n"
+    }
+}
+
 test "XLSX expansion counts against max_bytes" {
     provide { std.tasks.PoolTasks } {
         // Small sheet, parsed on one worker: 100 references to a 10 KB string.
