@@ -393,3 +393,522 @@ test "XLSX expansion counts against max_bytes" {
         let _ = extract(split, Options { max_bytes: 4_000_000 })?
     }
 }
+
+priv fn is_invalid(bytes: [u8], opts: Options) -> bool needs { std.tasks.Tasks } {
+    try {
+        let _ = extract(bytes, opts)?
+        false
+    } catch {
+        Error.Invalid(_) => true
+        _ => false
+    }
+}
+
+priv fn utf16le(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    out.push(0xffu8)
+    out.push(0xfeu8)
+    let i = 0u64
+    while i < b.len() {
+        out.push(b[i])
+        out.push(0u8)
+        i = i + 1
+    }
+    out
+}
+
+priv fn utf16be(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    out.push(0xfeu8)
+    out.push(0xffu8)
+    let i = 0u64
+    while i < b.len() {
+        out.push(0u8)
+        out.push(b[i])
+        i = i + 1
+    }
+    out
+}
+
+test "u64 parsing rejects overflow instead of trapping" {
+    assert parse_u64_slice(std.bytes.of_str("0")) == .Some(0u64)
+    assert parse_u64_slice(std.bytes.of_str("007")) == .Some(7u64)
+    assert parse_u64_slice(std.bytes.of_str("18446744073709551615")) == .Some(18_446_744_073_709_551_615u64)
+    assert parse_u64_slice(std.bytes.of_str("18446744073709551616")) == .None
+    assert parse_u64_slice(std.bytes.of_str("99999999999999999999999999")) == .None
+    assert parse_u64_slice(std.bytes.of_str("12a")) == .None
+    assert parse_u64_slice(std.bytes.of_str(" 7")) == .None
+    assert parse_u64_slice(std.bytes.of_str("")) == .None
+
+    assert parse_u64_flag("42") == .Some(42u64)
+    assert parse_u64_flag("18446744073709551615") == .Some(18_446_744_073_709_551_615u64)
+    assert parse_u64_flag("18446744073709551616") == .None
+    assert parse_u64_flag("99999999999999999999999999") == .None
+    assert parse_u64_flag("-1") == .None
+    assert parse_u64_flag("") == .None
+    assert parse_u64_flag("1_000") == .None
+}
+
+test "Table cell lookup with huge indexes returns empty instead of trapping" {
+    provide { std.tasks.PoolTasks } {
+        let doc = extract(std.bytes.of_str("a,b\n1,2\n"), Options { filename: "x.csv" })?
+        assert doc.table.cell_str(0, 18_446_744_073_709_551_615u64) == ""
+        assert doc.table.cell_str(1, 18_446_744_073_709_551_615u64) == ""
+        assert doc.table.cell_str(18_446_744_073_709_551_615u64, 0) == ""
+        assert doc.table.cell_str(1, 1) == "2"
+        assert doc.table.row_len(18_446_744_073_709_551_615u64) == 0
+    }
+}
+
+test "detects formats with tricky names and magic bytes" {
+    assert detect_format(std.bytes.of_str("%PDF-1.7"), "data.csv") == Format.Pdf
+    assert detect_format(std.bytes.of_str(""), "book.XLSX") == Format.Xlsx
+    assert detect_format(std.bytes.of_str("hi"), "dir.name/file") == Format.Text
+    assert detect_format(std.bytes.of_str("hi"), "noext") == Format.Text
+    let pk: Vec<u8> = [80u8, 75u8, 3u8, 4u8, 106u8, 117u8, 110u8, 107u8]
+    assert detect_format(pk, "") == Format.Text
+    assert detect_format(pk, "notes.txt") == Format.Text
+    assert detect_format(std.bytes.of_str("a,b\n"), "sheet.tsv") == Format.Csv
+}
+
+test "empty input per forced format" {
+    provide { std.tasks.PoolTasks } {
+        let empty: Vec<u8> = []
+        let text = extract(empty, Options { format: .Text })?
+        assert text.segments.len() == 1
+        assert text.segments[0].text == ""
+
+        let csv = extract(empty, Options { format: .Csv })?
+        assert csv.table.is_empty()
+        assert render_json(csv) == "[]\n"
+        assert render_csv(csv) == ""
+        assert render_markdown(csv) == ""
+
+        assert is_invalid(empty, Options { format: .Pdf })
+        assert is_invalid(empty, Options { format: .Docx })
+        assert is_invalid(empty, Options { format: .Pptx })
+        assert is_invalid(empty, Options { format: .Xlsx })
+
+        let ws = extract(std.bytes.of_str("  \n\t "), Options { format: .Text })?
+        assert ws.segments[0].text == ""
+    }
+}
+
+test "CSV and text inputs count against max_bytes" {
+    provide { std.tasks.PoolTasks } {
+        assert too_large(std.bytes.of_str("hello"), 4)
+        let exact = extract(std.bytes.of_str("hello"), Options { format: .Text, max_bytes: 5 })?
+        assert exact.segments[0].text == "hello"
+
+        let csv_over = try {
+            let _ = extract(std.bytes.of_str("a,b\n"), Options { filename: "x.csv", max_bytes: 3 })?
+            false
+        } catch {
+            Error.TooLarge(_) => true
+            _ => false
+        }
+        assert csv_over
+        let _ = extract(std.bytes.of_str("a,b\n"), Options { filename: "x.csv", max_bytes: 4 })?
+
+        let empty_ok = extract(std.bytes.of_str(""), Options { format: .Text, max_bytes: 0 })?
+        assert empty_ok.segments[0].text == ""
+        let one_over = try {
+            let _ = extract(std.bytes.of_str("x"), Options { format: .Text, max_bytes: 0 })?
+            false
+        } catch {
+            Error.TooLarge(_) => true
+            _ => false
+        }
+        assert one_over
+    }
+}
+
+test "decodes UTF-16LE and BE text and CSV" {
+    provide { std.tasks.PoolTasks } {
+        assert decode_text(utf16le("Hi")) == "Hi"
+        assert decode_text(utf16be("Hi")) == "Hi"
+
+        // "é" U+00E9 then emoji U+1F600 (surrogate pair D83D DE00), little-endian.
+        let mix: Vec<u8> = [0xffu8, 0xfeu8, 0xe9u8, 0u8, 0x3du8, 0xd8u8, 0x00u8, 0xdeu8]
+        assert decode_text(mix) == "é😀"
+
+        let unpaired: Vec<u8> = [0xffu8, 0xfeu8, 0x00u8, 0xd8u8]
+        assert decode_text(unpaired) == "�"
+
+        let odd: Vec<u8> = [0xffu8, 0xfeu8, 'H', 0u8, 'i']
+        assert decode_text(odd) == "H"
+
+        let doc = extract(utf16le("a,b\n1,2\n"), Options { format: .Csv })?
+        assert doc.table.row_count() == 2
+        assert doc.table.cell_str(1, 0) == "1"
+        assert doc.table.cell_str(1, 1) == "2"
+
+        let doc_be = extract(utf16be("a,b\n"), Options { format: .Csv })?
+        assert doc_be.table.cell_str(0, 1) == "b"
+
+        let text = extract(utf16le("Hello World"), Options { format: .Text })?
+        assert text.segments[0].text == "Hello World"
+    }
+}
+
+test "CSV dialect edges: CRLF, CR, quotes, blank lines, CP1252" {
+    provide { std.tasks.PoolTasks } {
+        let crlf = extract(std.bytes.of_str("a,b\r\n1,2\r\n"), Options { filename: "x.csv" })?
+        assert crlf.table.row_count() == 2
+        assert crlf.table.cell_str(1, 1) == "2"
+
+        let cr = extract(std.bytes.of_str("a,b\r1,2\r"), Options { filename: "x.csv" })?
+        assert cr.table.row_count() == 2
+
+        let quoted = extract(std.bytes.of_str("a,b\n\"x\ny\",2\n"), Options { filename: "x.csv" })?
+        assert quoted.table.cell_str(1, 0) == "x\ny"
+        assert render_csv(quoted).contains("\"x\ny\"")
+
+        let blanks = extract(std.bytes.of_str("a\n\n\nb\n"), Options { filename: "x.csv" })?
+        assert blanks.table.row_count() == 2
+
+        let trailing = extract(std.bytes.of_str("a,b,\n"), Options { filename: "x.csv" })?
+        assert trailing.table.row_len(0) == 3
+        assert trailing.table.cell_str(0, 2) == ""
+
+        let single = extract(std.bytes.of_str("a\n1\n"), Options { filename: "x.csv" })?
+        assert render_markdown(single) == "| a |\n| --- |\n| 1 |\n"
+
+        let semi = extract(std.bytes.of_str("\"a,b\";c\n1;2\n"), Options { filename: "x.csv" })?
+        assert semi.table.cell_str(0, 0) == "a,b"
+        assert semi.table.cell_str(0, 1) == "c"
+
+        let tab = extract(std.bytes.of_str("a\tb\n1\t2\n"), Options { filename: "x.csv" })?
+        assert tab.table.cell_str(1, 1) == "2"
+
+        let cp: Vec<u8> = ['a', '\n', 0x93u8, 'h', 'i', 0x94u8, '\n']
+        let smart = extract(cp, Options { filename: "x.csv" })?
+        assert smart.table.cell_str(1, 0) == "“hi”"
+
+        let nul: Vec<u8> = ['a', 0u8, 'b', ',', 'c', '\n']
+        let nul_doc = extract(nul, Options { filename: "x.csv" })?
+        assert nul_doc.table.cell(0, 0).len() == 3
+
+        assert is_invalid(std.bytes.of_str("a,b\n\"unclosed,3\n"), Options { filename: "x.csv" })
+    }
+}
+
+test "large CSV parses through the parallel path identically" {
+    provide { std.tasks.PoolTasks } {
+        let b = std.bytes.Bytes.new()
+        let i = 0u64
+        while i < 40_000 {
+            b.push_str("k")
+            b.push_u64(i)
+            if i % 5_000 == 0 {
+                b.push_str(",\"x\ny\"\n")
+            } else {
+                b.push_str(",v")
+                b.push_u64(i)
+                b.push_byte('\n')
+            }
+            i = i + 1
+        }
+        let doc = extract(b.view_of(), Options { filename: "big.csv" })?
+        assert doc.table.row_count() == 40_000
+        assert doc.table.cell_str(0, 0) == "k0"
+        assert doc.table.cell_str(0, 1) == "x\ny"
+        assert doc.table.cell_str(39_999, 0) == "k39999"
+        assert doc.table.cell_str(39_999, 1) == "v39999"
+        assert render_csv(doc.clone()) == render_csv_parallel(doc.clone())
+        assert render_markdown(doc.clone()) == render_markdown_parallel(doc)
+    }
+}
+
+test "renderers escape JSON, CSV and Markdown specials" {
+    provide { std.tasks.PoolTasks } {
+        let raw: Vec<u8> = ['a', '"', 'b', '\\', 'c', 0x01u8, 'd']
+        let doc = extract(raw, Options { format: .Text })?
+        let json = render_json(doc)
+        assert json.contains("a\\\"b\\\\c\\u0001d")
+
+        let cell = extract(std.bytes.of_str("\"a|b\nc\",d\n"), Options { filename: "x.csv" })?
+        let md = render_markdown(cell)
+        assert md.contains("a\\|b c")
+
+        let csv_doc = extract(std.bytes.of_str("a,\"say \"\"hi\"\"\"\n"), Options { filename: "x.csv" })?
+        assert render_csv(csv_doc).contains("\"say \"\"hi\"\"\"")
+    }
+}
+
+test "raw mode keeps original whitespace in text" {
+    provide { std.tasks.PoolTasks } {
+        let doc = extract(std.bytes.of_str("  a  b  "), Options { format: .Text, normalize: false })?
+        assert doc.segments[0].text == "  a  b  "
+        let norm = extract(std.bytes.of_str("  a  b  "), Options { format: .Text })?
+        assert norm.segments[0].text == "a b"
+    }
+}
+
+test "XLSX shared string indexes that are missing or invalid never trap" {
+    provide { std.tasks.PoolTasks } {
+        let rows = "<row><c t=\"s\"><v>999</v></c><c t=\"s\"><v>abc</v></c><c t=\"s\"><v>99999999999999999999999999</v></c><c t=\"s\"><v>0</v></c></row>"
+        let doc = extract(xlsx_bytes("<sst><si><t>real</t></si></sst>", rows)?, Options {})?
+        assert doc.table.cell_str(0, 0) == ""
+        assert doc.table.cell_str(0, 1) == ""
+        assert doc.table.cell_str(0, 2) == ""
+        assert doc.table.cell_str(0, 3) == "real"
+
+        // No sharedStrings.xml at all: shared cells come out empty.
+        let arch = zip.Archive.new()
+        arch.put("xl/worksheets/sheet1.xml", std.bytes.of_str("<worksheet><sheetData><row><c t=\"s\"><v>0</v></c><c><v>plain</v></c></row></sheetData></worksheet>"), .Deflated)?
+        let no_ss = extract(arch.to_bytes(), Options {})?
+        assert no_ss.table.cell_str(0, 0) == ""
+        assert no_ss.table.cell_str(0, 1) == "plain"
+
+        // Duplicate column references append cells instead of trapping.
+        let dup_rows = "<row><c r=\"A1\"><v>10</v></c><c r=\"A1\"><v>20</v></c></row>"
+        let dup = extract(xlsx_bytes("<sst/>", dup_rows)?, Options {})?
+        assert dup.table.row_len(0) == 2
+        assert dup.table.cell_str(0, 1) == "20"
+
+        // Stored (uncompressed) zip entries extract the same.
+        let stored_arch = zip.Archive.new()
+        stored_arch.put("xl/sharedStrings.xml", std.bytes.of_str("<sst/>"), .Stored)?
+        stored_arch.put("xl/worksheets/sheet1.xml", std.bytes.of_str("<worksheet><sheetData><row><c><v>s</v></c></row></sheetData></worksheet>"), .Stored)?
+        let stored = extract(stored_arch.to_bytes(), Options {})?
+        assert stored.table.cell_str(0, 0) == "s"
+    }
+}
+
+test "XLSX multi-sheet edges: missing file, empty sheet, odd names" {
+    provide { std.tasks.PoolTasks } {
+        let arch = zip.Archive.new()
+        let workbook = "<workbook><sheets><sheet name=\"First, Sheet\" sheetId=\"1\" r:id=\"rId1\"/><sheet sheetId=\"2\" r:id=\"rId2\"/><sheet name=\"Bad&#10;Name\" sheetId=\"3\" r:id=\"rId3\"/><sheet name=\"Ghost\" sheetId=\"4\" r:id=\"rId4\"/></sheets></workbook>"
+        let rels = "<Relationships><Relationship Id=\"rId1\" Type=\"worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"worksheet\" Target=\"worksheets/sheet2.xml\"/><Relationship Id=\"rId3\" Type=\"worksheet\" Target=\"worksheets/sheet3.xml\"/><Relationship Id=\"rId4\" Type=\"worksheet\" Target=\"worksheets/missing.xml\"/></Relationships>"
+        arch.put("xl/workbook.xml", std.bytes.of_str(workbook), .Deflated)?
+        arch.put("xl/_rels/workbook.xml.rels", std.bytes.of_str(rels), .Deflated)?
+        arch.put("xl/worksheets/sheet1.xml", std.bytes.of_str("<worksheet><sheetData><row><c><v>one</v></c></row></sheetData></worksheet>"), .Deflated)?
+        arch.put("xl/worksheets/sheet2.xml", std.bytes.of_str("<worksheet><sheetData><row r=\"1\"/></sheetData></worksheet>"), .Deflated)?
+        arch.put("xl/worksheets/sheet3.xml", std.bytes.of_str("<worksheet><sheetData><row><c><v>three</v></c></row></sheetData></worksheet>"), .Deflated)?
+        let doc = extract(arch.to_bytes(), Options {})?
+        assert doc.sheets.len() == 3
+        assert doc.sheets[0].name == "First, Sheet"
+        assert doc.sheets[1].name == "Sheet2"
+        assert doc.sheets[2].name == "Bad\nName"
+        assert doc.sheets[1].table.is_empty()
+
+        let md = render_markdown(doc.clone())
+        assert md.contains("## First, Sheet\n")
+        assert md.contains("## Bad Name\n")
+        assert !md.contains("## Sheet2")
+
+        let csv_out = render_csv(doc.clone())
+        assert csv_out.starts_with("sheet,one\n")
+        assert csv_out.contains("\"Bad\nName\",three\n")
+
+        let json = render_json(doc)
+        assert json.contains("\"sheet\":\"Bad\\nName\"")
+    }
+}
+
+test "DOCX entities, CDATA and malformed XML" {
+    provide { std.tasks.PoolTasks } {
+        let arch = zip.Archive.new()
+        arch.put("word/document.xml", std.bytes.of_str("<?xml version=\"1.0\"?><w:document><w:body><w:p><w:r><w:t>&#65;&#x42;</w:t></w:r><w:r><w:t><![CDATA[a<b&c]]></w:t></w:r></w:p></w:body></w:document>"), .Deflated)?
+        let doc = extract(arch.to_bytes(), Options {})?
+        assert doc.segments[0].text == "AB a<b&c"
+
+        let arch2 = zip.Archive.new()
+        arch2.put("word/document.xml", std.bytes.of_str("<w:document><w:body><w:p><w:r><w:t>&xxe;</w:t></w:r></w:p></w:body></w:document>"), .Deflated)?
+        let doc2 = extract(arch2.to_bytes(), Options {})?
+        assert doc2.segments[0].text == "&xxe;"
+
+        // Truncated XML is tolerated: the text gathered so far is returned.
+        let bad = zip.Archive.new()
+        bad.put("word/document.xml", std.bytes.of_str("<w:document><w:body><w:p><w:r><w:t>oops"), .Deflated)?
+        let partial = extract(bad.to_bytes(), Options { format: .Docx })?
+        assert partial.segments[0].text == "oops"
+
+        let empty_zip = zip.Archive.new()
+        assert is_invalid(empty_zip.to_bytes(), Options { format: .Docx })
+        assert is_invalid(empty_zip.to_bytes(), Options { format: .Xlsx })
+    }
+}
+
+test "PPTX edges: noise entries, exact slide limit, oversized archive" {
+    provide { std.tasks.PoolTasks } {
+        let arch = zip.Archive.new()
+        arch.put("[Content_Types].xml", std.bytes.of_str("junk"), .Deflated)?
+        arch.put("ppt/notesSlides/notesSlide1.xml", std.bytes.of_str("<p:sld><a:t>NOTES</a:t></p:sld>"), .Deflated)?
+        arch.put("ppt/slides/slide1.xml", std.bytes.of_str("<p:sld><a:t>Real</a:t></p:sld>"), .Deflated)?
+        let doc = extract(arch.to_bytes(), Options {})?
+        assert doc.segments.len() == 1
+        assert doc.segments[0].text == "Real"
+
+        let two = zip.Archive.new()
+        two.put("ppt/slides/slide1.xml", std.bytes.of_str("<p:sld><a:t>A</a:t></p:sld>"), .Deflated)?
+        two.put("ppt/slides/slide2.xml", std.bytes.of_str("<p:sld><a:t>B</a:t></p:sld>"), .Deflated)?
+        let at_limit = extract(two.to_bytes(), Options { max_slides: 2 })?
+        assert at_limit.segments.len() == 2
+        assert too_large(two.to_bytes(), 10)
+
+        // Aggregate inflated size over budget is TooLarge, not Invalid.
+        let big_arch = zip.Archive.new()
+        let big_slide = "<p:sld><a:t>${repeat("a", 4_000)}</a:t></p:sld>"
+        let s = 0u64
+        while s < 8 {
+            big_arch.put("ppt/slides/slide${s + 1}.xml", std.bytes.of_str(big_slide), .Deflated)?
+            s = s + 1
+        }
+        let over = try {
+            let _ = extract(big_arch.to_bytes(), Options { max_bytes: 4_096 })?
+            false
+        } catch {
+            Error.TooLarge(_) => true
+            _ => false
+        }
+        assert over
+
+        // A slide entry whose number overflows u64 is ignored, not a trap.
+        let ovf = zip.Archive.new()
+        ovf.put("ppt/slides/slide99999999999999999999999.xml", std.bytes.of_str("<p:sld><a:t>Hi</a:t></p:sld>"), .Deflated)?
+        assert is_invalid(ovf.to_bytes(), Options { format: .Pptx })
+
+        // One oversized DOCX entry is TooLarge too.
+        let big_docx = zip.Archive.new()
+        big_docx.put("word/document.xml", std.bytes.of_str("<w:document><w:body><w:p><w:r><w:t>${repeat("a", 5_000)}</w:t></w:r></w:p></w:body></w:document>"), .Deflated)?
+        let docx_over = try {
+            let _ = extract(big_docx.to_bytes(), Options { max_bytes: 4_096 })?
+            false
+        } catch {
+            Error.TooLarge(_) => true
+            _ => false
+        }
+        assert docx_over
+    }
+}
+
+test "PDF edges: two pages, bad streams, truncated files" {
+    provide { std.tasks.PoolTasks } {
+        let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+        let c1 = "BT /F1 12 Tf (One) Tj ET"
+        let c2 = "BT /F1 12 Tf (Two) Tj ET"
+        let two_page = build_pdf([
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Count 2 /MediaBox [0 0 100 100] /Kids [3 0 R 4 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>",
+            "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >>",
+            font.clone(),
+            "<< /Length ${c1.len()} >>\nstream\n$c1\nendstream",
+            "<< /Length ${c2.len()} >>\nstream\n$c2\nendstream",
+        ])
+        let doc = extract(two_page, Options {})?
+        assert doc.segments.len() == 2
+        assert doc.segments[0].text == "One"
+        assert doc.segments[1].page == .Some(2u64)
+        assert doc.segments[1].text == "Two"
+
+        let one_page = try {
+            let _ = extract(two_page, Options { max_pages: 1 })?
+            false
+        } catch {
+            Error.TooLarge(_) => true
+            _ => false
+        }
+        assert one_page
+
+        let bad_stream = build_pdf([
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Count 1 /MediaBox [0 0 100 100] /Kids [3 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+            font.clone(),
+            "<< /Length 8 /Filter /FlateDecode >>\nstream\njunkjunk\nendstream",
+        ])
+        assert is_invalid(bad_stream, Options {})
+
+        let half = two_page[0..two_page.len() / 2]
+        assert is_invalid(half, Options { format: .Pdf })
+
+        let count0 = build_pdf([
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Count 0 /MediaBox [0 0 100 100] /Kids [3 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+            font.clone(),
+            "<< /Length ${c1.len()} >>\nstream\n$c1\nendstream",
+        ])
+        let lenient = extract(count0, Options {})?
+        assert lenient.segments.len() == 1
+        assert lenient.segments[0].text == "One"
+    }
+}
+
+test "fuzz: random bytes and mutations never trap" {
+    provide { std.tasks.PoolTasks } {
+        // Deterministic LCG (modulus 2^31 keeps every intermediate in u64 range).
+        let state = 305_419_896u64
+        let fmts: Vec<Format> = [.Auto, .Pdf, .Docx, .Pptx, .Xlsx, .Csv, .Text]
+        let round = 0u64
+        while round < 150 {
+            let len = round % 65
+            let b = std.bytes.Bytes.with_capacity(len)
+            let k = 0u64
+            while k < len {
+                state = (state * 1_103_515_245u64 + 12_345u64) % 2_147_483_648u64
+                b.push_byte(((state >> 16) % 256).to_u8())
+                k = k + 1
+            }
+            let fi = 0u64
+            while fi < fmts.len() {
+                let _ = try {
+                    let _d = extract(b.view_of(), Options { format: fmts[fi] })?
+                    true
+                } catch {
+                    _ => false
+                }
+                fi = fi + 1
+            }
+            round = round + 1
+        }
+
+        // Mutations and truncations of a valid DOCX archive.
+        let arch = zip.Archive.new()
+        arch.put("word/document.xml", std.bytes.of_str("<w:document><w:body><w:p><w:r><w:t>Fallible &amp; Friends</w:t></w:r></w:p></w:body></w:document>"), .Deflated)?
+        let good = arch.to_bytes()
+        let m = 0u64
+        while m < 200 {
+            let mutated = std.bytes.Bytes.new()
+            if m % 2 == 0 {
+                let pos = (m * 37 + 11) % good.len()
+                mutated.push_bytes(good[0..pos])
+                mutated.push_byte(255u8 - good[pos])
+                mutated.push_bytes(good[pos + 1..good.len()])
+            } else {
+                let cut = (m * 53) % (good.len() + 1)
+                mutated.push_bytes(good[0..cut])
+            }
+            let _ = try {
+                let _d = extract(mutated.view_of(), Options {})?
+                true
+            } catch {
+                _ => false
+            }
+            let _ = try {
+                let _d = extract(mutated.view_of(), Options { format: .Docx })?
+                true
+            } catch {
+                _ => false
+            }
+            m = m + 1
+        }
+    }
+}
+
+test "README library example renders markdown, JSON and CSV from one doc" {
+    provide { std.tasks.PoolTasks } {
+        let doc = extract(std.bytes.of_str("a,b\n1,2\n"), Options { filename: "x.csv", max_bytes: 10_485_760 })?
+        let md = render_markdown(doc)
+        let json = render_json(doc)
+        let csv = render_csv(doc)
+        assert md.contains("| a | b |")
+        assert json.contains("\"text\":\"a\\tb\\n1\\t2\"")
+        assert csv == "a,b\n1,2\n"
+    }
+}
