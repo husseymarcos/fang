@@ -4,6 +4,18 @@ const CSV_PARALLEL_BYTES: u64 = 262_144
 const CSV_PART_ROWS: u64 = 4_096
 
 pub fn extract_csv_doc(data: [u8], opts: Options) -> Document needs { std.tasks.Tasks } fails { Error } {
+    match decode_utf16(data) {
+        .Some(u16) => {
+            let table = parse_csv_bytes(u16)?
+            return Document {
+                format: .Csv
+                segments: []
+                table: move table
+                sheets: []
+            }
+        }
+        .None => ()
+    }
     let start = 0u64
     if data.len() >= 3 && data[0] == 0xefu8 && data[1] == 0xbbu8 && data[2] == 0xbfu8 {
         start = 3

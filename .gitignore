@@ -2,3 +2,5 @@
 /fang
 *.o
 *.a
+benchmarks/work/
+__pycache__/

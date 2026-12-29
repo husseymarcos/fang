@@ -71,8 +71,8 @@ pub fn Table.row_len(t: Table, r: u64) -> u64 {
 pub fn Table.cell(t: Table, r: u64, c: u64) -> [u8] from { t } {
     if r >= t.row_ends.len() { return t.data.view_of()[0..0] }
     let row_start = if r == 0 { 0u64 } else { t.row_ends[r - 1] }
+    if c >= t.row_ends[r] - row_start { return t.data.view_of()[0..0] }
     let idx = row_start + c
-    if idx >= t.row_ends[r] { return t.data.view_of()[0..0] }
     let b_start = if idx == 0 { 0u64 } else { t.cell_ends[idx - 1] }
     let b_end = t.cell_ends[idx]
     t.data.view_of()[b_start..b_end]
@@ -114,6 +114,9 @@ pub fn extract(data: [u8], opts: Options) -> Document needs { std.tasks.Tasks } 
     let fmt = match opts.format {
         .Auto => detect_format(data, opts.filename)
         other => other
+    }
+    if (fmt == .Csv || fmt == .Text) && data.len() > opts.max_bytes {
+        fail Error.TooLarge("Input is ${data.len()} bytes, over the ${opts.max_bytes} byte limit")
     }
     match fmt {
         .Pdf => extract_pdf(data, opts)?
@@ -243,6 +246,7 @@ pub fn render_csv(doc: Document) -> str {
         }
         return out.into_str_lossy()
     }
+    if doc.segments.is_empty() { return "" }
     let out = std.bytes.Bytes.new()
     out.push_str("page,text\n")
     for seg in doc.segments {
@@ -283,13 +287,28 @@ priv fn render_markdown_sheets(sheets: Vec<Sheet>) -> str {
         if !first { out.push_byte('\n') }
         first = false
         if !s.name.is_empty() {
-            out.push_str("## ")
-            out.push_str(s.name)
-            out.push_str("\n\n")
+            push_sheet_heading_md(mut out, s.name)
         }
         out.push_str(format_markdown_table(s.table))
     }
     out.into_str_lossy()
+}
+
+/// Sheet names come from workbook XML and may contain newlines; keep the heading on one line.
+priv fn push_sheet_heading_md(mut out: std.bytes.Bytes, name: str) {
+    out.push_str("## ")
+    let b: [u8] = name
+    let i = 0u64
+    while i < b.len() {
+        let ch = b[i]
+        if ch == '\n' || ch == '\r' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(ch)
+        }
+        i = i + 1
+    }
+    out.push_str("\n\n")
 }
 
 priv fn render_markdown_sheets_parallel(sheets: Vec<Sheet>) -> str needs { std.tasks.Tasks } {
@@ -300,9 +319,7 @@ priv fn render_markdown_sheets_parallel(sheets: Vec<Sheet>) -> str needs { std.t
         if !first { out.push_byte('\n') }
         first = false
         if !s.name.is_empty() {
-            out.push_str("## ")
-            out.push_str(s.name)
-            out.push_str("\n\n")
+            push_sheet_heading_md(mut out, s.name)
         }
         if s.table.row_count() >= 4_096 {
             out.push_str(format_markdown_table_parallel(s.table))
@@ -620,8 +637,73 @@ priv fn hex_digit(n: u8) -> u8 {
     if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
 }
 
-/// Decode UTF-8 (stripping BOM) or Windows-1252, optionally collapsing whitespace runs in one pass.
+/// If `data` starts with a UTF-16LE or UTF-16BE byte-order mark, decode it to UTF-8
+/// (unpaired surrogates become U+FFFD, a trailing odd byte is ignored); otherwise `.None`.
+pub fn decode_utf16(data: [u8]) -> Option<Vec<u8>> {
+    if data.len() < 2 { return .None }
+    let little = if data[0] == 0xffu8 && data[1] == 0xfeu8 {
+        true
+    } else if data[0] == 0xfeu8 && data[1] == 0xffu8 {
+        false
+    } else {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(data.len() / 2 + 16)
+    transcode_utf16_into(mut out, data, little)
+    .Some(out.into_vec())
+}
+
+priv fn utf16_unit(data: [u8], i: u64, little: bool) -> u32 {
+    if little {
+        data[i].to_u32() | ((data[i + 1]).to_u32() << 8)
+    } else {
+        (data[i].to_u32() << 8) | (data[i + 1]).to_u32()
+    }
+}
+
+priv fn push_codepoint(mut out: std.bytes.Bytes, cp: u32) {
+    // push_scalar returns the bytes written; 0 means the value was not a scalar.
+    if out.push_scalar(cp) == 0u64 {
+        let _ = out.push_scalar(0xfffd)
+    }
+}
+
+priv fn transcode_utf16_into(mut out: std.bytes.Bytes, data: [u8], little: bool) {
+    let i = 2u64
+    while i + 1 < data.len() {
+        let u = utf16_unit(data, i, little)
+        i = i + 2
+        if u >= 0xd800u32 && u <= 0xdbffu32 {
+            if i + 1 < data.len() {
+                let u2 = utf16_unit(data, i, little)
+                if u2 >= 0xdc00u32 && u2 <= 0xdfffu32 {
+                    i = i + 2
+                    push_codepoint(mut out, 0x10000u32 + ((u - 0xd800u32) << 10) + (u2 - 0xdc00u32))
+                    continue
+                }
+            }
+            push_codepoint(mut out, 0xfffd)
+        } else if u >= 0xdc00u32 && u <= 0xdfffu32 {
+            push_codepoint(mut out, 0xfffd)
+        } else {
+            push_codepoint(mut out, u)
+        }
+    }
+}
+
+/// Decode UTF-16 with BOM, UTF-8 (stripping BOM) or Windows-1252, optionally collapsing whitespace runs in one pass.
 pub fn decode_and_normalize_into(mut out: std.bytes.Bytes, data: [u8], normalize: bool) {
+    match decode_utf16(data) {
+        .Some(u16) => {
+            if normalize {
+                normalize_utf8_into(mut out, u16)
+            } else {
+                strip_nul_into(mut out, u16)
+            }
+            return
+        }
+        .None => ()
+    }
     let start = 0u64
     if data.len() >= 3 && data[0] == 0xefu8 && data[1] == 0xbbu8 && data[2] == 0xbfu8 {
         start = 3

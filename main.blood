@@ -27,16 +27,7 @@ fn save(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 
 fn parse_u64_flag(val: str) -> Option<u64> {
     let b: [u8] = val
-    if b.is_empty() { return .None }
-    let out = 0u64
-    let i = 0u64
-    while i < b.len() {
-        let ch = b[i]
-        if ch < '0' || ch > '9' { return .None }
-        out = out * 10 + (ch - '0').to_u64()
-        i = i + 1
-    }
-    .Some(out)
+    parse_u64_slice(b)
 }
 
 pub fn main() -> u8 {
@@ -135,11 +126,26 @@ pub fn main() -> u8 {
                 .Csv => render_csv_parallel(doc)
             }
             if output.is_empty() {
-                std.sys.Stdio.write_out(rendered)?
+                try {
+                    std.sys.Stdio.write_out(rendered)?
+                    0u8
+                } catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("fang: could not write to standard output")
+                        1u8
+                    }
+                }
             } else {
-                save(output, rendered)?
+                try {
+                    save(output.clone(), rendered)?
+                    0u8
+                } catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("fang: could not write $output")
+                        1u8
+                    }
+                }
             }
-            0u8
         } catch {
             std.sys.IoError { .. } => {
                 std.sys.Stdio.eprintln("fang: could not read $input")
